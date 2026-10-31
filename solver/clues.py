@@ -40,6 +40,7 @@ class Clues:
             cls, across: str, down: str, across_lengths: str, down_lengths: str,
             *,
             create_unmatched_clues: bool = False,
+            has_length: bool = False,
             rewrite_expression: Callable[[str], str] | None = None
     ) -> Sequence[Clue]:
         all_clue_info = cls.clue_info_from_clue_sizes(across_lengths, down_lengths)
@@ -47,12 +48,13 @@ class Clues:
         if not rewrite_expression:
             def rewrite_expression(x: str) -> str:
                 return x
+        pattern = re.compile(r'(\d+) (.*) \((\d+)\)' if has_length else r'(\d+) (.*)')
         for lines, is_across in ((across, True), (down, False)):
             for line in lines.splitlines():
                 line = line.strip()
                 if not line:
                     continue
-                match = re.fullmatch(r'(\d+) (.*)', line)
+                match = pattern.fullmatch(line)
                 if not match:
                     raise ValueError(f'Cannot create a match from "{line}"')
                 number = int(match.group(1))
@@ -61,6 +63,8 @@ class Clues:
                 except KeyError:
                     print(f'Cannot find a clue {number}{across}')
                     continue
+                if has_length and length != int(match.group(3)):
+                    print(f'Length mismatch for clue {number}{across}')
                 expression = rewrite_expression(match.group(2).strip())
                 clue = Clue(name, is_across, location, length, expression=expression)
                 result.append(clue)
