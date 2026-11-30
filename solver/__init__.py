@@ -1,29 +1,30 @@
-from .base_solver import BaseSolver, KnownClueDict
-from .clue import Clue, ClueValueGenerator
-from .clue_types import AbstractClueValue, ClueValue, Letter, Location
-from .clues import Clues
-from .constraint_solver import (
+lazy from .base_solver import BaseSolver, KnownClueDict
+lazy from .clue import Clue, ClueValueGenerator
+lazy from .clue_types import AbstractClueValue, ClueValue, Letter, Location
+lazy from .clues import Clues
+lazy from .constraint_solver import (
     AbstractLetterCountHandler,
     Constraint,
     ConstraintSolver,
     LCH_Info,
     LetterCountHandler,
 )
-from .dancing_links import DancingLinks, DancingLinksBounds, DLConstraint, Orderer
-from .dancing_links_solver import DancingLinksSolver
-from .draw_grid import DrawGridKwargs
-from .equation_parser import EquationParser, Parse
-from .equation_solver import EquationSolver, KnownLetterDict
-from .evaluator import Evaluator
-from .intersection import Intersection
-from .interval_solver import IntervalSolver
-from .multi_equation_solver import MultiEquationSolver
+lazy from .dancing_links import DancingLinks, DancingLinksBounds, DLConstraint, Orderer
+lazy from .dancing_links_solver import DancingLinksSolver
+lazy from .draw_grid import DrawGridKwargs
+lazy from .equation_parser import EquationParser, Parse
+lazy from .equation_solver import EquationSolver, KnownLetterDict
+lazy from .evaluator import Evaluator
+lazy from .intersection import Intersection
+lazy from .interval_solver import ClueEquations, IntervalSolver
+lazy from .multi_equation_solver import MultiEquationSolver
 
 __all__ = [
     "AbstractClueValue",
     "AbstractLetterCountHandler",
     "BaseSolver",
     "Clue",
+    "ClueEquations",
     "ClueValue",
     "ClueValueGenerator",
     "Clues",

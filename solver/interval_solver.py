@@ -1,14 +1,16 @@
 """Constraint propagation over interval arithmetic, for puzzles whose clues are equations."""
 import math
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from fractions import Fraction
+from functools import cached_property
 from typing import Self
 
 import pyintval as iv  # pip install pyintval
 
 from .evaluator import Evaluator
 
-__all__ = ["IntervalSolver"]
+__all__ = ["ClueEquations", "IntervalSolver"]
 
 # --------------------------------------------------------------------------
 # Interval arithmetic, provided by pyintval
@@ -103,10 +105,42 @@ type Domains = dict[str, list[int]]
 type Arc = tuple[int, str]      # (clue index, letter): prune the letter using only that clue
 
 
+@dataclass(frozen=True)
+class ClueEquations:
+    """
+    Everything the solver knows about one clue.  The evaluators must all give the same whole
+    number, which has "length" digits.  The name identifies the clue in messages.  "bounds" is an
+    optional inclusive (low, high) range that tightens the range that the length allows.
+    """
+    name: str
+    evaluators: Sequence[Evaluator]
+    length: int
+    bounds: tuple[int, int] | None = None
+
+    def __post_init__(self) -> None:
+        lo, hi = self.band
+        if lo > hi:
+            raise ValueError(f"Clue {self.name}: bounds {self.bounds} do not allow any "
+                             f"{self.length}-digit number")
+
+    @cached_property
+    def uses(self) -> frozenset[str]:
+        """The letters that appear in the clue's equations."""
+        return frozenset(v for ev in self.evaluators for v in ev.vars)
+
+    @cached_property
+    def band(self) -> tuple[int, int]:
+        """The smallest and largest whole numbers that the answer can be."""
+        lo, hi = 10 ** (self.length - 1), 10 ** self.length - 1
+        if self.bounds is not None:
+            lo, hi = max(lo, self.bounds[0]), min(hi, self.bounds[1])
+        return lo, hi
+
+
 class IntervalSolver:
     """
-    Solves for letter values using Evaluators.  Equation number i has one or more Evaluators, which
-    must all give the same whole number, with lengths[i] digits.
+    Solves for letter values using Evaluators.  Each clue (a ClueEquations) has one or more
+    Evaluators, which must all give the same whole number, with the right number of digits.
 
     Each letter has a sorted domain.  An equation is "possible" if evaluating it over the intervals
     [min(domain), max(domain)] can still land inside its band.  Propagation shaves impossible
@@ -114,44 +148,56 @@ class IntervalSolver:
     Letters must all have different values.  Evaluator.raw_call works with both Fractions and
     Intervals, provided the mapping given to the Evaluator uses power() and factorial().
     """
-    evaluators: Sequence[Sequence[Evaluator]]
+    equations: Sequence[ClueEquations]
     items: Sequence[int]
-    _bands: list[tuple[int, int]]
     letters: Sequence[str]
     _clues_of: dict[str, list[int]]
     _arcs: dict[str, list[Arc]]
-    _uses: list[frozenset[str]]
     debug: bool
     clue_possible_calls: int
 
-    def __init__(self, evaluators: Sequence[Sequence[Evaluator]], lengths: Sequence[int],
-                 items: Iterable[int]) -> None:
-        assert len(evaluators) == len(lengths)
+    def __init__(self, equations: Sequence[ClueEquations], items: Iterable[int]) -> None:
+        names = [equation.name for equation in equations]
+        if len(set(names)) != len(names):
+            raise ValueError(f"Clue names must be unique: {names}")
         self.clue_possible_calls = 0
-        self.evaluators = evaluators
+        self.equations = equations
         self.items = list(items)
-        self._bands = [(10 ** (length - 1), 10 ** length - 1) for length in lengths]
-        self._uses = [frozenset(v for ev in evs for v in ev.vars) for evs in evaluators]
-        self.letters = sorted(set().union(*self._uses))
-        self._clues_of = {c: [i for i, uses in enumerate(self._uses) if c in uses]
-                          for c in self.letters}
+        uses = [equation.uses for equation in equations]
+        self.letters = sorted(set().union(*uses))
+        self._clues_of = {c: [i for i, used in enumerate(uses) if c in used] for c in self.letters}
         # When letter c changes, these (clue, letter) pairs may be able to prune something new.
-        self._arcs = {c: [(i, o) for i in self._clues_of[c] for o in sorted(self._uses[i] - {c})]
+        self._arcs = {c: [(i, o) for i in self._clues_of[c] for o in sorted(uses[i] - {c})]
                       for c in self.letters}
 
     @classmethod
-    def from_clue_text(cls, clue_text: str, lengths: Sequence[int], items: Iterable[int]) -> Self:
+    def from_clue_text(cls, clue_text: str, lengths: Sequence[int], items: Iterable[int],
+                       bounds: Mapping[str, tuple[int, int]] | None = None) -> Self:
         """
         Builds a solver from the text of the clues and the (sorted) lengths of their answers.
-        Each line of clue_text is a three-character clue number followed by the clue's
-        equation(s).  lengths[i] is the length of the answer to clue i + 1.
+        Blank lines and lines starting with "#" are ignored.  Every other line is the clue's name
+        followed by a space (or by "." and a space), and then the clue's equation(s).  The name is
+        a string, and identifies the clue in messages.  lengths[i] is the length of the answer to
+        the i-th clue line.  "bounds" maps the name of a clue to an inclusive (low, high) range
+        that is tighter than the one its length gives.
         """
         mapping = {'fact': factorial, 'pow': power}
-        evaluators = []
-        for number, line in enumerate(clue_text.strip().splitlines(), start=1):
-            assert number == int(line[0:3])
-            evaluators.append(Evaluator.create_evaluators(line[3:].strip(), mapping=mapping))
-        return cls(evaluators, lengths, items)
+        lines = [line.strip() for line in clue_text.splitlines()]
+        lines = [line for line in lines if line and not line.startswith("#")]
+        if len(lines) != len(lengths):
+            raise ValueError(f"{len(lines)} clues, but {len(lengths)} lengths")
+        bounds = dict(bounds or {})
+        equations = []
+        for line, length in zip(lines, lengths):
+            name, _, text = line.partition(" ")
+            name, text = name.removesuffix("."), text.strip()
+            if not name or not text:
+                raise ValueError(f"Expected a name and an equation: {line!r}")
+            evaluators = Evaluator.create_evaluators(text, mapping=mapping)
+            equations.append(ClueEquations(name, evaluators, length, bounds.pop(name, None)))
+        if bounds:
+            raise ValueError(f"Bounds given for clues that do not exist: {sorted(bounds)}")
+        return cls(equations, items)
 
     def check_solution(self, letters: Mapping[str, int], answers: Sequence[int]) -> bool:
         """Called with a complete assignment.  Override to add constraints between clues."""
@@ -164,9 +210,9 @@ class IntervalSolver:
         equation is evaluated over the interval [min(domain), max(domain)] of each letter.
         """
         self.clue_possible_calls += 1
-        lo, hi = self._bands[index]         # plain whole numbers
+        lo, hi = self.equations[index].band         # plain whole numbers
         exact = None
-        for ev in self.evaluators[index]:   # all the equations of a clue must agree
+        for ev in self.equations[index].evaluators:   # all the equations of a clue must agree
             if all(len(dom[c]) == 1 for c in ev.vars):
                 try:
                     v = ev.raw_call({c: Fraction(dom[c][0]) for c in ev.vars})
@@ -199,13 +245,14 @@ class IntervalSolver:
         if self.debug:
             print(" | " * depth + message)
 
-    def propagate(self, dom: Domains, change: tuple[str, list[int]] | None = None,
+    def propagate(self, dom: Domains, changes: Iterable[tuple[str, list[int]]],
                   depth: int = 0) -> bool:
         """
         Shave impossible values off each end of every domain until stable.
         dom is modified in place, so the caller must pass a copy that it is willing to lose.
-        "change" is a (letter, new_domain) pair: dom was stable until this letter's domain is
-        replaced by the smaller new_domain.  None means that anything might have changed.
+        "changes" is a list of (letter, new_domain) pairs: dom was stable until each letter's
+        domain is replaced by new_domain.  A letter that is not yet in dom is simply added, so
+        the first call can pass an empty dom and the starting domain of every letter.
         """
         pending: dict[Arc, None] = {}      # Used as an ordered set: first in, first
 
@@ -219,8 +266,9 @@ class IntervalSolver:
 
         def shrink(letter: str, new_domain: list[int]) -> bool:
             """Install a smaller domain, and schedule the letters that it affects."""
-            if new_domain != dom[letter]:
-                trace(f"{letter}: {self._show(dom[letter])} -> {self._show(new_domain)}")
+            old_domain = dom.get(letter)
+            trace(f"{letter}: {'' if old_domain is None else self._show(old_domain) + ' -> '}"
+                  f"{self._show(new_domain)}")
             dom[letter] = new_domain
             if not new_domain:
                 trace(f"{letter}: domain is empty")
@@ -228,13 +276,13 @@ class IntervalSolver:
             queue_letter(letter)
             if len(new_domain) == 1:    # all-different: remove a fixed value elsewhere
                 v = new_domain[0]
-                for other in self.letters:
+                for other in dom:   # letters that are not in dom yet cannot have v removed
                     if other != letter and v in dom[other]:
                         if not shrink(other, [x for x in dom[other] if x != v]):
                             return False
             return True
 
-        for letter, new_domain in ([(c, dom[c]) for c in self.letters] if change is None else [change]):
+        for letter, new_domain in changes:
             if not shrink(letter, new_domain):
                 return False
         trace(f"start: {len(pending)} pending")
@@ -243,13 +291,13 @@ class IntervalSolver:
             del pending[arc]
             clue, ch = arc
             d = dom[ch]
-            trace(f"examine {ch} {self._show(d)} using clue {clue + 1}; still pending: {len(pending)}")
+            trace(f"examine {ch} {self._show(d)} using clue {self.equations[clue].name}; still pending: {len(pending)}")
             if len(d) == 1:
                 # Nothing to prune.  A clue with a free letter gets checked when that letter is
                 # pruned, so only a clue whose letters are all fixed needs checking here.
-                if all(len(dom[c]) == 1 for c in self._uses[clue]) \
+                if all(len(dom[c]) == 1 for c in self.equations[clue].uses) \
                         and not self.clue_possible(clue, dom):
-                    trace(f"{ch}={d[0]}: clue {clue + 1} is impossible")
+                    trace(f"{ch}={d[0]}: clue {self.equations[clue].name} is impossible")
                     return False
                 continue
             for side in (0, -1):
@@ -264,7 +312,7 @@ class IntervalSolver:
                     d = d[1:] if side == 0 else d[:-1]
                 if removed:
                     trace(f"{ch}: removed {self._show(removed)} from the {'bottom' if side == 0 else 'top'}"
-                          f" because of clue {clue + 1}")
+                          f" because of clue {self.equations[clue].name}")
                 if not d:
                     return False
             if len(d) != len(dom[ch]) and not shrink(ch, d):
@@ -276,15 +324,17 @@ class IntervalSolver:
         solutions = []
         self.debug = debug
         self.clue_possible_calls = 0
+        if len(self.items) < len(self.letters):
+            return solutions    # The letters must all differ, so there are not enough values.
 
-        def search(dom: Domains, change: tuple[str, list[int]] | None = None, depth: int = 0) -> None:
+        def search(dom: Domains, changes: Iterable[tuple[str, list[int]]], depth: int = 0) -> None:
             def trace(message: str) -> None:
                 self._trace(depth, message)
 
             if self.debug:
                 old_fixed = {c for c, d in dom.items() if len(d) == 1}
                 old_total = sum(len(d) for d in dom.values())
-            if not self.propagate(dom, change, depth):
+            if not self.propagate(dom, changes, depth):
                 trace("contradiction: abandoning this branch")
                 return
             if self.debug:
@@ -297,7 +347,7 @@ class IntervalSolver:
                 fixed = {c: dom[c][0] for c in self.letters}
                 # Every clue is known to be valid, so its first equation gives the answer.
                 exact = {c: Fraction(v) for c, v in fixed.items()}
-                answers = [int(evs[0].raw_call(exact)) for evs in self.evaluators]
+                answers = [int(eq.evaluators[0].raw_call(exact)) for eq in self.equations]
                 if self.check_solution(fixed, answers):
                     trace(f"SOLUTION: {fixed}")
                     solutions.append((fixed, answers))
@@ -310,8 +360,8 @@ class IntervalSolver:
             trace(f"branching on {ch} {self._show(d)} into {len(parts)} parts")
             for i, part in enumerate(parts, start=1):
                 trace(f"branch {i}/{len(parts)}: {ch} = {self._show(part)}")
-                search(dict(dom), (ch, part), depth + 1)  # a fresh copy of dom for each piece
+                search(dict(dom), [(ch, part)], depth + 1)  # a fresh copy of dom for each piece
 
-        search({c: list(self.items) for c in self.letters})
+        search({}, [(c, list(self.items)) for c in self.letters])
         print(f"clue_possible was called {self.clue_possible_calls} times")
         return solutions
