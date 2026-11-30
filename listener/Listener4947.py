@@ -1,13 +1,13 @@
-from collections import Counter, defaultdict
-from collections.abc import Hashable, Sequence
+from collections import defaultdict
+from collections.abc import Callable, Hashable, Sequence
 from functools import cache
+from typing import override
 
 from more_itertools import map_reduce
 
 from misc import subscript_digits
 from solver import (
     AbstractClueValue,
-    Clue,
     Clues,
     DancingLinksSolver,
     DLConstraint,
@@ -43,7 +43,6 @@ class MyClueValue(AbstractClueValue):
     def __hash__(self) -> int:
         return hash(self._key())
 
-    @cache
     def __repr__(self) -> str:
         base_digits = ''.join(subscript_digits[int(x)] for x in str(self.base))
         return f'{self._text}{base_digits}={self.value}'
@@ -52,6 +51,28 @@ class MyClueValue(AbstractClueValue):
     def get_all() -> list[MyClueValue]:
         return [MyClueValue(i * i, base)
                 for i in range(2, 27) for base in range(2, 18)]
+
+
+ALWAYS_SQUARE_CLUES = frozenset(("13a", "17a", "25a", "27a", "19d", "29d", "30d"))
+
+
+def _is(value: int) -> Callable[[MyClueValue], bool]:
+    return lambda x: x.value == value
+
+
+# Clues that are not "always square" are restricted by what the clue says.
+CLUE_FILTERS: dict[str, Callable[[MyClueValue], bool]] = {
+    "10a": lambda x: x.base == 5,
+    "12a": _is(25),
+    "14a": _is(64),
+    "15a": _is(576),
+    "26a": _is(49),
+    "30a": _is(9),
+    "31a": lambda x: x.base != 10,
+    "17d": lambda x: x[1] in "0149G",  # Middle digit is square
+    "24d": lambda x: x.value != 484,
+    "34d": _is(256),
+}
 
 
 class Listener4947 (DancingLinksSolver):
@@ -64,50 +85,36 @@ class Listener4947 (DancingLinksSolver):
     def __init__(self):
         clues = Clues.clues_from_clue_sizes(ACROSS, DOWN)
         for clue in clues:
-            if clue.name in ("13a", "17a", "25a", "27a", "19d", "29d", "30d"):
-                clue.generator = self.always_square_generator
-            else:
-                clue.generator = self.default_generator
+            clue.generator = self.default_generator
         self.all_solutions = defaultdict(set)
-        self.all_values = map_reduce(MyClueValue.get_all(), lambda x: (len(x), self.is_always_square(x)), )
+        self.all_values = map_reduce(MyClueValue.get_all(),
+                                     lambda x: (len(x), self.is_always_square(x)))
         super().__init__(clues)
 
-    def always_square_generator(self, clue):
-        return self.all_values[clue.length, True]
-
     def default_generator(self, clue):
+        if clue.name in ALWAYS_SQUARE_CLUES:
+            return self.all_values[clue.length, True]
         values = self.all_values[clue.length, False]
-        match clue.name:
-            case "10a":
-                values = [x for x in values if x.base == 5]
-            case "12a":
-                values = [x for x in values if x.value == 25]
-            case "14a":
-                values = [x for x in values if x.value == 64]
-            case "15a":
-                values = [x for x in values if x.value == 576]
-            case "26a":
-                values = [x for x in values if x.value == 49]
-            case "30a":
-                values = [x for x in values if x.value == 9]
-            case "31a":
-                values = [x for x in values if x.base != 10]
-            case "17d":
-                values = [x for x in values if x[1] in '0149G']
-            case "24d":
-                values = [x for x in values if x.value != 484]
-            case "34d":
-                values = [x for x in values if x.value == 256]
-        return values
+        keep = CLUE_FILTERS.get(clue.name)
+        return [x for x in values if keep(x)] if keep else values
 
     def get_clue_value_constraints(
             self, clue, value: MyClueValue, optional_constraints) -> Sequence[DLConstraint]:
+        # Zeros are counted per cell (see _add_zero_counting), so no Digit=0 item here.
         result = [*super().get_clue_value_constraints(clue, value, optional_constraints),
                   f"Square={value.value}",
                   f"Base={value.base}",
-                  *[f"Digit={digit}" for digit in sorted(set(str(value)))]
+                  *[f"Digit={digit}" for digit in sorted(set(str(value))) if digit != '0'],
+                  *[(self._zero_item(location), 'Z' if digit == '0' else 'N')
+                    for location, digit in zip(clue.locations, str(value), strict=True)],
                   ]
+        optional_constraints.update(self._zero_item(location) for location in clue.locations)
         return result
+
+    @staticmethod
+    def _zero_item(location: tuple[int, int]) -> str:
+        row, column = location
+        return f"z_r{row}c{column}"
 
     def update_constraints(self, constraints: dict[Hashable, list[DLConstraint]],
                            optional_constraints: set[str],
@@ -115,39 +122,51 @@ class Listener4947 (DancingLinksSolver):
         # Bases 2-8 are used three times.  The others are used 1-3 times
         for i in range(2, 18):
             bounds[f"Base={i}"] = (3, 3) if i <= 8 else (1, 3)
-        # Every digit occurs at least once. We can't deal with zeros right now.
-        for digit in "0123456789ABCDEFG":
-            bounds[f"Digit={digit}"] = (1, len(self.clue_list)) if digit != '0' else (1, 32)
+        # Every digit other than zero occurs at least once.
+        for digit in "123456789ABCDEFG":
+            bounds[f"Digit={digit}"] = (1, len(self.clue_list))
         # Every square is used once or twice.
         for i in range(2, 27):
             bounds[f"Square={i * i}"] = (1, 2)
+        self._add_zero_counting(constraints, bounds)
 
-    def check_raw_solution(self, rows: Sequence[Hashable]) -> bool:
-        known_clues: KnownClueDict = {
-            row[0]: row[1] for row in rows
-            if isinstance(row, tuple) and len(row) == 2 and isinstance(row[0], Clue)
-        }
-        grid = {location: digit
-                for clue, value in known_clues.items()
-                for location, digit in zip(clue.locations, value, strict=True)
-                }
+    def _add_zero_counting(self, constraints: dict[Hashable, list[DLConstraint]],
+                           bounds: dict[str, tuple[int, int]]) -> None:
+        """Count the zeros in the grid exactly, one cell at a time.
 
-        assert len(grid) == 81 - 2
-        digits = Counter(grid.values())
-        return digits['0'] == 16
+        A row can only cover an item once, so counting zeros per entry would count
+        100000 as one zero and a zero in a crossing as two.  Instead each cell must
+        choose between a "zero" row and a "nonzero" row.  The color of z_r{r}c{c}
+        forces that choice to agree with every entry through the cell, and only the
+        zero rows cover the item "#Zero", whose bounds are exactly 16.
 
+        The new primary items start with '#' so the search defers them: with only two
+        options each, they would otherwise be chosen before the clues.
+        """
+        cells = {location for clue in self.clue_list for location in clue.locations}
+        for location in sorted(cells):
+            if not self.is_start_location(location):
+                row, column = location
+                cell, zero_item = f"#cell_r{row}c{column}", self._zero_item(location)
+                constraints[cell, "nonzero"] = [cell, (zero_item, 'N')]
+                constraints[cell, "zero"] = [cell, "#Zero", (zero_item, 'Z')]
+        bounds["#Zero"] = (16, 16)
+
+    @override
     def show_solution(self, known_clues: KnownClueDict) -> None:
         grid = {location: digit
                 for clue, value in known_clues.items()
-                for location, digit in zip(clue.locations, value, strict=True)
+                for location, digit in zip(clue.locations, str(value), strict=True)
                 }
-        self.all_solutions[frozendict(grid)].add(frozendict(known_clues))
+        self.all_solutions[frozendict(grid)].add(frozendict(known_clues)) # noqa
 
     def finish_up(self):
         clues = sorted(self.clue_list,
                        key=lambda x: (not x.is_across, x.locations[0]))
         for solutions in self.all_solutions.values():
-            if len(solutions) == 1: continue
+            if len(solutions) == 1:
+                # self.plot_board(next(iter(solutions)), subtext=f'Solutions: {len(solutions)}')
+                continue
             special_values = {}
             for clue in clues:
                 all_values = {solution[clue] for solution in solutions}
@@ -157,12 +176,8 @@ class Listener4947 (DancingLinksSolver):
             clue, values = next(iter(special_values.items()))
             shading = dict.fromkeys(clue.locations, 'red')
             subtext = ', '.join(sorted(str(value.value) for value in values))
-            self.plot_board(next(iter(solutions)), shading=shading, subtext=subtext)
-
-            for clue in clues:
-                all_values = sorted({solution[clue] for solution in solutions})
-                all_values = ', '.join(repr(v) for v in all_values)
-                print(clue.name, all_values)
+            self.plot_board(next(iter(solutions)),
+                            shading=shading, subtext=f"Values: {subtext}", font_multiplier=.9)
 
     @staticmethod
     @cache
@@ -170,12 +185,6 @@ class Listener4947 (DancingLinksSolver):
         text = value._text
         mx = max(int(digit, 36) for digit in text)
         return all(is_square(int(text, base)) for base in range(max(mx + 1, 2), 36))
-
-
-
-
-
-
 
 
 if __name__ == '__main__':
