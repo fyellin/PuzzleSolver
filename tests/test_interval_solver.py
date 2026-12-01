@@ -43,9 +43,24 @@ def test_duplicate_names_are_rejected() -> None:
 
 def test_solve_uses_the_names_in_the_trace(capsys: pytest.CaptureFixture[str]) -> None:
     solver = IntervalSolver.from_clue_text("first. X+X\n", [2], range(1, 10))
-    solutions = solver.solve(debug=True)
-    assert [values for values, _ in solutions] == [{"X": x} for x in range(5, 10)]
+    solver.solve(debug_propagate=True)
     assert "using clue first" in capsys.readouterr().out
+
+
+def test_max_debug_depth_hides_deeper_messages(capsys: pytest.CaptureFixture[str]) -> None:
+    solver = IntervalSolver.from_clue_text("1 A+B = C\n2 A*B", [1, 1], range(1, 5))
+    solver.solve(debug=True, max_debug_depth=0)
+    out = capsys.readouterr().out
+    assert "branching on" in out
+    assert " | " not in out
+    solver.solve(debug=True)
+    assert " | " in capsys.readouterr().out
+
+
+def test_debug_does_not_trace_propagate(capsys: pytest.CaptureFixture[str]) -> None:
+    solver = IntervalSolver.from_clue_text("first. X+X\n", [2], range(1, 10))
+    solver.solve(debug=True)
+    assert "examine" not in capsys.readouterr().out
 
 
 def test_bounds_tighten_the_band_for_only_the_named_clue() -> None:
@@ -71,3 +86,88 @@ def test_bounds_with_no_possible_answer_are_rejected() -> None:
 def test_bounds_for_an_unknown_clue_are_rejected() -> None:
     with pytest.raises(ValueError):
         IntervalSolver.from_clue_text("a X+X", [2], range(1, 10), {"b": (10, 20)})
+
+
+class OrderedSolver(IntervalSolver):
+    def ordered_groups(self) -> list[list[str]]:
+        return [["a", "b"]]
+
+
+class FilteringSolver(IntervalSolver):
+    def check_solution(self, letters: dict[str, int], answers: list[int]) -> bool:
+        return answers[0] < answers[1]
+
+
+def test_ordered_groups_prune_domains_during_propagation() -> None:
+    solver = OrderedSolver.from_clue_text("a X\nb Y", [1, 1], range(1, 10))
+    dom: dict[str, list[int]] = {}
+    assert solver.propagate(dom, [(c, list(solver.items)) for c in solver.letters])
+    assert dom["X"][-1] == 8
+    assert dom["Y"][0] == 2
+
+
+def test_ordered_groups_give_the_same_solutions_as_filtering() -> None:
+    text = "a A\nb B+C"
+    ordered = OrderedSolver.from_clue_text(text, [1, 1], range(1, 5)).solve()
+    filtered = FilteringSolver.from_clue_text(text, [1, 1], range(1, 5)).solve()
+    assert sorted(ordered, key=str) == sorted(filtered, key=str)
+    assert len(ordered) > 0
+
+
+def test_ordered_group_with_an_unknown_name_is_rejected() -> None:
+    class BadSolver(IntervalSolver):
+        def ordered_groups(self) -> list[list[str]]:
+            return [["a", "zzz"]]
+
+    with pytest.raises(ValueError):
+        BadSolver.from_clue_text("a X\nb Y", [1, 1], range(1, 10))
+
+
+def test_a_clue_in_two_ordered_groups_is_rejected() -> None:
+    class OverlapSolver(IntervalSolver):
+        def ordered_groups(self) -> list[list[str]]:
+            return [["a", "b"], ["b"]]
+
+    with pytest.raises(ValueError):
+        OverlapSolver.from_clue_text("a X\nb Y", [1, 1], range(1, 10))
+
+
+def solve_with(constraints, text="a X\nb Y", items=range(10, 40)):
+    """The solutions of a solver whose clue_constraints() returns the given constraints."""
+    class ConstrainedSolver(IntervalSolver):
+        def clue_constraints(self):
+            return constraints
+
+    return ConstrainedSolver.from_clue_text(text, [2, 2], items).solve()
+
+
+def test_constraint_limits_the_values() -> None:
+    solutions = solve_with([("a", lambda x: x[1] == '5')])
+    assert sorted({values["X"] for values, _ in solutions}) == [15, 25, 35]
+    assert len(solutions) == 3 * 29      # Y is any other value
+
+
+def test_constraint_moves_the_ends_of_a_range() -> None:
+    class ConstrainedSolver(IntervalSolver):
+        def clue_constraints(self):
+            return [("a", lambda x: '25' <= x <= '35')]
+
+    solver = ConstrainedSolver.from_clue_text("a X", [2], range(10, 100))
+    dom: dict[str, list[int]] = {}
+    assert solver.propagate(dom, [("X", list(solver.items))])
+    assert (dom["X"][0], dom["X"][-1]) == (25, 35)
+
+
+def test_several_constraints_on_a_clue_all_apply() -> None:
+    solutions = solve_with([("a", lambda x: x[1] == '5'), ("a", lambda x: x[0] != '2')])
+    assert sorted({values["X"] for values, _ in solutions}) == [15, 35]
+
+
+def test_constraint_that_names_an_unknown_clue_is_rejected() -> None:
+    with pytest.raises(ValueError):
+        solve_with([("zzz", lambda x: True)])
+
+
+def test_a_clue_with_no_allowed_value_is_rejected() -> None:
+    with pytest.raises(ValueError):
+        solve_with([("a", lambda x: False)])

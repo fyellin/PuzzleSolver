@@ -1,6 +1,7 @@
 """Constraint propagation over interval arithmetic, for puzzles whose clues are equations."""
+import bisect
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import cached_property
@@ -44,10 +45,11 @@ def power(b, e):
 
     Raises ArithmeticError if the clue cannot be valid:
     Exact: if the result is irrational, or is bigger than MAX_POW.
-    Interval: if even the smallest result is bigger than MAX_POW.  In this puzzle every base is
-    >= 1 and every exponent is > 0, so b ** e grows with both b and e: the smallest result is
-    b.lo ** e.lo and the largest is b.hi ** e.hi.  Results above MAX_POW would have raised an
-    error, so the top of the range is cut to MAX_POW.
+    Interval: if even the smallest result is bigger than MAX_POW.  Every base must be >= 1, but
+    an exponent may be negative or zero.  Then b ** e grows with e, and it is monotone in b
+    (growing if e > 0, shrinking if e < 0), so the smallest and largest results are at corners
+    of the box [b.lo, b.hi] x [e.lo, e.hi].  Results above MAX_POW would have raised an error,
+    so the top of the range is cut to MAX_POW.
     """
     if _is_exact(b, e):
         b, e = Fraction(b), Fraction(e)
@@ -69,17 +71,20 @@ def power(b, e):
         b = iv.Interval(b)
     if not isinstance(e, iv.Interval):
         e = iv.Interval(e)
-    assert b.lo >= 1 and e.lo > 0, "puzzle powers have base >= 1, exponent > 0"
+    assert b.lo >= 1, "puzzle powers have base >= 1"
 
     def too_big(base, exp):                 # would base ** exp exceed MAX_POW?
         return exp * math.log10(base) > LOG10_MAX_POW
 
-    if too_big(b.lo, e.lo):
+    corners = [(base, exp) for base in (b.lo, b.hi) for exp in (e.lo, e.hi)]
+    big = [too_big(base, exp) for base, exp in corners]
+    if all(big):                            # even the smallest result is too big
         raise NotExact
-    if too_big(b.hi, e.hi):
-        low = (iv.Interval(b.lo) ** iv.Interval(e.lo)).lo
-        return iv.Interval(low, float(MAX_POW))
-    return b ** e                           # safe: pyintval computes it directly
+    if not any(big):
+        return b ** e                       # safe: pyintval computes it directly
+    values = [iv.Interval(float(MAX_POW)) if is_big else iv.Interval(base) ** iv.Interval(exp)
+              for (base, exp), is_big in zip(corners, big)]
+    return iv.Interval(min(v.lo for v in values), max(v.hi for v in values))
 
 
 def factorial(x):
@@ -101,7 +106,10 @@ def factorial(x):
     return iv.Interval(iv.Interval(math.factorial(lo)).lo, iv.Interval(math.factorial(hi)).hi)
 
 
+MAX_ALLOWED_VALUES = 100_000    # a clue constrained by one-clue lambdas lists its allowed values
+
 type Domains = dict[str, list[int]]
+type ClueConstraint = tuple[str, Callable[[str], bool]]
 type Arc = tuple[int, str]      # (clue index, letter): prune the letter using only that clue
 
 
@@ -153,22 +161,51 @@ class IntervalSolver:
     letters: Sequence[str]
     _clues_of: dict[str, list[int]]
     _arcs: dict[str, list[Arc]]
+    _affected: dict[str, list[int]]
+    _group_of: dict[int, list[int]]
+    _range_cache: dict
+    _allowed: list[list[int] | None]
+    _unary: list[list[Callable[[str], bool]]]
     debug: bool
+    debug_propagate: bool
+    max_debug_depth: int | None
     clue_possible_calls: int
 
     def __init__(self, equations: Sequence[ClueEquations], items: Iterable[int]) -> None:
         names = [equation.name for equation in equations]
         if len(set(names)) != len(names):
             raise ValueError(f"Clue names must be unique: {names}")
+        self.debug = self.debug_propagate = False
+        self.max_debug_depth = None
         self.clue_possible_calls = 0
         self.equations = equations
         self.items = list(items)
         uses = [equation.uses for equation in equations]
         self.letters = sorted(set().union(*uses))
+        index_of = {name: i for i, name in enumerate(names)}
+        self._group_of = {}
+        for names_in_group in self.ordered_groups():
+            if unknown := [name for name in names_in_group if name not in index_of]:
+                raise ValueError(f"Unknown clue names in ordered group: {unknown}")
+            group = [index_of[name] for name in names_in_group]
+            for name, i in zip(names_in_group, group):
+                if i in self._group_of:
+                    raise ValueError(f"Clue {name} is in more than one ordered group")
+                self._group_of[i] = group
+        self._unary = [[] for _ in equations]
+        for name, predicate in self.clue_constraints():
+            if name not in index_of:
+                raise ValueError(f"Unknown clue name in a constraint: {name}")
+            self._unary[index_of[name]].append(predicate)
+        self._allowed = [self._allowed_values(i) for i in range(len(equations))]
         self._clues_of = {c: [i for i, used in enumerate(uses) if c in used] for c in self.letters}
+        # A change to letter c changes its clues, and so also every clue that is ordered against them.
+        self._affected = {c: sorted({j for i in self._clues_of[c] for j in self._group_of.get(i, [i])})
+                          for c in self.letters}
         # When letter c changes, these (clue, letter) pairs may be able to prune something new.
-        self._arcs = {c: [(i, o) for i in self._clues_of[c] for o in sorted(uses[i] - {c})]
+        self._arcs = {c: [(i, o) for i in self._affected[c] for o in sorted(uses[i] - {c})]
                       for c in self.letters}
+        self._range_cache = {}
 
     @classmethod
     def from_clue_text(cls, clue_text: str, lengths: Sequence[int], items: Iterable[int],
@@ -203,35 +240,122 @@ class IntervalSolver:
         """Called with a complete assignment.  Override to add constraints between clues."""
         return True
 
-    def clue_possible(self, index: int, dom: Domains) -> bool:
+    def ordered_groups(self) -> Sequence[Sequence[str]]:
         """
-        Can equation number index still land in its band, given the current letter domains?
-        An equation whose letters all have a single value is evaluated exactly; any other
-        equation is evaluated over the interval [min(domain), max(domain)] of each letter.
+        Override to return groups of clue names whose values must be strictly increasing, in
+        the order given.  Each clue may be in at most one group.  Propagation uses this to reject
+        a letter value when some clue could not fit between its neighbors, instead of waiting for
+        check_solution on a full assignment.
         """
-        self.clue_possible_calls += 1
-        lo, hi = self.equations[index].band         # plain whole numbers
+        return []
+
+    def clue_constraints(self) -> Sequence[ClueConstraint]:
+        """
+        Override to return (clue name, predicate) pairs.  The predicate is given the clue's answer
+        as a string and returns True if that answer is allowed.  A clue may have several.
+        """
+        return []
+
+    def _allowed_values(self, index: int) -> list[int] | None:
+        """The sorted values of a clue that pass all of its one-clue constraints, or None if it
+        has none, or if there are too many values in its band to list."""
+        predicates = self._unary[index]
+        if not predicates:
+            return None
+        lo, hi = self.equations[index].band
+        if hi - lo + 1 > MAX_ALLOWED_VALUES:
+            return None
+        allowed = [v for v in range(lo, hi + 1) if all(p(str(v)) for p in predicates)]
+        if not allowed:
+            raise ValueError(f"Clue {self.equations[index].name}: no value passes its constraints")
+        return allowed
+
+    def _value_range(self, index: int, dom: Domains) -> tuple[int, int] | None:
+        """
+        The (low, high) whole numbers that equation number index might still have, given the
+        current letter domains, or None if it can have none.  An equation whose letters all have a
+        single value is evaluated exactly; any other equation is evaluated over the interval
+        [min(domain), max(domain)] of each letter.  The answer depends only on those ends and on
+        which domains are single values, so it is cached on them.
+        """
+        equation = self.equations[index]
+        key = (index, *[(dom[c][0], dom[c][-1], len(dom[c]) == 1) for c in sorted(equation.uses)])
+        try:
+            return self._range_cache[key]
+        except KeyError:
+            pass
+        if len(self._range_cache) > 2_000_000:
+            self._range_cache.clear()
+        result = self._compute_range(index, dom)
+        self._range_cache[key] = result
+        return result
+
+    def _compute_range(self, index: int, dom: Domains) -> tuple[int, int] | None:
+        equation = self.equations[index]
+        lo, hi = equation.band         # plain whole numbers
         exact = None
-        for ev in self.equations[index].evaluators:   # all the equations of a clue must agree
+        for ev in equation.evaluators:   # all the equations of a clue must agree
             if all(len(dom[c]) == 1 for c in ev.vars):
                 try:
                     v = ev.raw_call({c: Fraction(dom[c][0]) for c in ev.vars})
                 except ArithmeticError:
-                    return False
+                    return None
                 if v.denominator != 1 or (exact is not None and v != exact):
-                    return False
+                    return None
                 exact = v
             else:
                 try:
                     r = ev.raw_call({c: interval(dom[c][0], dom[c][-1]) for c in ev.vars})
                 except ArithmeticError:
-                    return False
+                    return None
                 if r.is_empty:
-                    return False
+                    return None
                 lo, hi = max(lo, r.lo), min(hi, r.hi)   # r.lo, r.hi are plain floats
         if exact is not None:
-            return lo <= exact <= hi      # Python compares ints and floats exactly
-        return math.ceil(lo) <= math.floor(hi)      # some whole number fits
+            if not lo <= exact <= hi:       # Python compares ints and floats exactly
+                return None
+            if not all(p(str(int(exact))) for p in self._unary[index]):
+                return None
+            return int(exact), int(exact)
+        lo, hi = math.ceil(lo), math.floor(hi)      # some whole number must fit
+        allowed = self._allowed[index]
+        if allowed is not None:         # move each end to the nearest value that is allowed
+            first = bisect.bisect_left(allowed, lo)
+            last = bisect.bisect_right(allowed, hi) - 1
+            if first > last:
+                return None
+            lo, hi = allowed[first], allowed[last]
+        return (lo, hi) if lo <= hi else None
+
+    def clue_possible(self, index: int, dom: Domains) -> bool:
+        """
+        Can equation number index still land in its band, given the current letter domains?
+        If the clue is in an ordered group, the whole group must also still fit in increasing
+        order.
+        """
+        self.clue_possible_calls += 1
+        if self._value_range(index, dom) is None:
+            return False
+        group = self._group_of.get(index)
+        return group is None or self._group_fits(group, dom)
+
+    def _group_fits(self, group: Sequence[int], dom: Domains) -> bool:
+        """Each clue must be larger than the smallest the one before it can be, and smaller than
+        the largest the one after it can be."""
+        ranges = [self._value_range(j, dom) for j in group]
+        if None in ranges:
+            return False
+        lows = []
+        low = -math.inf
+        for lo, _ in ranges:
+            low = max(lo, low + 1)
+            lows.append(low)
+        high = math.inf
+        for k in range(len(ranges) - 1, -1, -1):
+            high = min(ranges[k][1], high - 1)
+            if lows[k] > high:
+                return False
+        return True
 
     @staticmethod
     def _show(domain: Sequence[int]) -> str:
@@ -242,7 +366,7 @@ class IntervalSolver:
 
     def _trace(self, depth: int, message: str) -> None:
         """Print a debugging message, indented to show how deep we are in the search."""
-        if self.debug:
+        if self.max_debug_depth is None or depth <= self.max_debug_depth:
             print(" | " * depth + message)
 
     def propagate(self, dom: Domains, changes: Iterable[tuple[str, list[int]]],
@@ -257,12 +381,13 @@ class IntervalSolver:
         pending: dict[Arc, None] = {}      # Used as an ordered set: first in, first
 
         def trace(message: str) -> None:
-            self._trace(depth, message)
+            if self.debug_propagate:
+                self._trace(depth, message)
 
         def queue_letter(letter: str) -> None:
             """Schedule everything that depends on the ends of this letter's domain."""
             pending.update(dict.fromkeys(self._arcs[letter]))
-            pending.update(dict.fromkeys((i, letter) for i in self._clues_of[letter]))
+            pending.update(dict.fromkeys((i, letter) for i in self._affected[letter]))
 
         def shrink(letter: str, new_domain: list[int]) -> bool:
             """Install a smaller domain, and schedule the letters that it affects."""
@@ -319,17 +444,26 @@ class IntervalSolver:
                 return False
         return True
 
-    def solve(self, debug: bool = False) -> list[tuple[dict[str, int], list[int]]]:
-        """Returns a list of (letter values, clue answers) pairs."""
+    def solve(self, debug: bool = False, max_debug_depth: int | None = None,
+              debug_propagate: bool = False) -> list[tuple[dict[str, int], list[int]]]:
+        """
+        Returns a list of (letter values, clue answers) pairs.
+        debug traces the search.  debug_propagate separately traces what propagate() does.
+        max_debug_depth, if not None, hides the messages of searches deeper than that.
+        """
         solutions = []
         self.debug = debug
+        self.debug_propagate = debug_propagate
+        self._range_cache.clear()
+        self.max_debug_depth = max_debug_depth
         self.clue_possible_calls = 0
         if len(self.items) < len(self.letters):
             return solutions    # The letters must all differ, so there are not enough values.
 
         def search(dom: Domains, changes: Iterable[tuple[str, list[int]]], depth: int = 0) -> None:
             def trace(message: str) -> None:
-                self._trace(depth, message)
+                if self.debug:
+                    self._trace(depth, message)
 
             if self.debug:
                 old_fixed = {c for c, d in dom.items() if len(d) == 1}

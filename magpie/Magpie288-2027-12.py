@@ -41,8 +41,8 @@ class Magpie288(DancingLinksSolver):
         super().__init__(clues)
 
     class MyIntervalSolver(IntervalSolver):
-        def check_solution(self, letters: Mapping[str, int], answers: Sequence[int]) -> bool:
-            return all(a < b for a, b in itertools.pairwise(answers))
+        def ordered_groups(self) -> Sequence[Sequence[str]]:
+            return [[equation.name for equation in self.equations]]
 
     def solve(self, *, show_time: bool = True, debug: bool = False,
               max_debug_depth: int | None = None) -> int:
@@ -52,10 +52,10 @@ class Magpie288(DancingLinksSolver):
         assert len(solutions) == 1
         _variables, values = solutions[0]
         print(values)
-        # entries = [str(x) for x in values]
-        # for clue in self.clue_list:
-        #     clue.generator = lambda x: entries
-        # super().solve(show_time=show_time, debug=debug, max_debug_depth=max_debug_depth)
+        entries = [str(x) for x in values]
+        for clue in self.clue_list:
+            clue.generator = lambda x: entries
+        super().solve(show_time=show_time, debug=debug, max_debug_depth=max_debug_depth)
 
     def draw_grid(self, **args: Unpack[DrawGridKwargs]) -> None:
         # There are no grid numbers
