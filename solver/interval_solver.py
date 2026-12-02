@@ -171,7 +171,14 @@ class IntervalSolver:
     max_debug_depth: int | None
     clue_possible_calls: int
 
-    def __init__(self, equations: Sequence[ClueEquations], items: Iterable[int]) -> None:
+    def __init__(self, equations: Sequence[ClueEquations], items: Iterable[int], *,
+                 ordered_groups: Sequence[Sequence[str]] = ()) -> None:
+        """
+        ordered_groups lists groups of clue names whose values must be strictly increasing, in
+        the order given.  Each clue may be in at most one group.  Propagation uses this to reject
+        a letter value when some clue could not fit between its neighbors, instead of waiting for
+        check_solution on a full assignment.
+        """
         names = [equation.name for equation in equations]
         if len(set(names)) != len(names):
             raise ValueError(f"Clue names must be unique: {names}")
@@ -184,7 +191,7 @@ class IntervalSolver:
         self.letters = sorted(set().union(*uses))
         index_of = {name: i for i, name in enumerate(names)}
         self._group_of = {}
-        for names_in_group in self.ordered_groups():
+        for names_in_group in ordered_groups:
             if unknown := [name for name in names_in_group if name not in index_of]:
                 raise ValueError(f"Unknown clue names in ordered group: {unknown}")
             group = [index_of[name] for name in names_in_group]
@@ -209,14 +216,15 @@ class IntervalSolver:
 
     @classmethod
     def from_clue_text(cls, clue_text: str, lengths: Sequence[int], items: Iterable[int],
-                       bounds: Mapping[str, tuple[int, int]] | None = None) -> Self:
+                       bounds: Mapping[str, tuple[int, int]] | None = None, *,
+                       ordered_groups: Sequence[Sequence[str]] = ()) -> Self:
         """
         Builds a solver from the text of the clues and the (sorted) lengths of their answers.
         Blank lines and lines starting with "#" are ignored.  Every other line is the clue's name
         followed by a space (or by "." and a space), and then the clue's equation(s).  The name is
         a string, and identifies the clue in messages.  lengths[i] is the length of the answer to
         the i-th clue line.  "bounds" maps the name of a clue to an inclusive (low, high) range
-        that is tighter than the one its length gives.
+        that is tighter than the one its length gives.  ordered_groups is as for the constructor.
         """
         mapping = {'fact': factorial, 'pow': power}
         lines = [line.strip() for line in clue_text.splitlines()]
@@ -234,20 +242,11 @@ class IntervalSolver:
             equations.append(ClueEquations(name, evaluators, length, bounds.pop(name, None)))
         if bounds:
             raise ValueError(f"Bounds given for clues that do not exist: {sorted(bounds)}")
-        return cls(equations, items)
+        return cls(equations, items, ordered_groups=ordered_groups)
 
     def check_solution(self, letters: Mapping[str, int], answers: Sequence[int]) -> bool:
         """Called with a complete assignment.  Override to add constraints between clues."""
         return True
-
-    def ordered_groups(self) -> Sequence[Sequence[str]]:
-        """
-        Override to return groups of clue names whose values must be strictly increasing, in
-        the order given.  Each clue may be in at most one group.  Propagation uses this to reject
-        a letter value when some clue could not fit between its neighbors, instead of waiting for
-        check_solution on a full assignment.
-        """
-        return []
 
     def clue_constraints(self) -> Sequence[ClueConstraint]:
         """

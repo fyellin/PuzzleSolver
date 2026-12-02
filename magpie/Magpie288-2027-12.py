@@ -1,5 +1,3 @@
-import itertools
-from collections.abc import Mapping, Sequence
 from typing import Unpack
 
 from solver import Clues, DancingLinksSolver, DrawGridKwargs, IntervalSolver
@@ -30,6 +28,7 @@ CLUES = """
 16 MUL+LO+F+KI+N+T!Y+R^E = HE^(AI)-N-T+H!-(E^A+V)/Y+HESMY-BR^(O/T)+H+E+R
 """
 
+
 class Magpie288(DancingLinksSolver):
     @classmethod
     def run(cls):
@@ -40,14 +39,12 @@ class Magpie288(DancingLinksSolver):
         clues = Clues.clues_from_clue_sizes(ACROSS_LENGTHS, DOWN_LENGTHS)
         super().__init__(clues)
 
-    class MyIntervalSolver(IntervalSolver):
-        def ordered_groups(self) -> Sequence[Sequence[str]]:
-            return [[equation.name for equation in self.equations]]
-
     def solve(self, *, show_time: bool = True, debug: bool = False,
               max_debug_depth: int | None = None) -> int:
         answer_lengths = sorted(clue.length for clue in self.clue_list)
-        interval_solver = self.MyIntervalSolver.from_clue_text(CLUES, answer_lengths, range(2, 51))
+        interval_solver = IntervalSolver.from_clue_text(
+            CLUES, answer_lengths, range(2, 51),
+            ordered_groups=[[str(i) for i in range(1, 17)]])
         solutions = interval_solver.solve(debug=False)
         assert len(solutions) == 1
         _variables, values = solutions[0]
@@ -55,7 +52,7 @@ class Magpie288(DancingLinksSolver):
         entries = [str(x) for x in values]
         for clue in self.clue_list:
             clue.generator = lambda x: entries
-        super().solve(show_time=show_time, debug=debug, max_debug_depth=max_debug_depth)
+        return super().solve(show_time=show_time, debug=debug, max_debug_depth=max_debug_depth)
 
     def draw_grid(self, **args: Unpack[DrawGridKwargs]) -> None:
         # There are no grid numbers
@@ -64,6 +61,7 @@ class Magpie288(DancingLinksSolver):
         shaded_squares = [(3, i) for i in range(1, 6)] + [(i, 3) for i in range(1, 8)]
         args['shading'] = dict.fromkeys(shaded_squares, '#FBCBBB')
         super().draw_grid(**args)
+
 
 if __name__ == "__main__":
     Magpie288.run()

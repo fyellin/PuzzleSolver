@@ -88,18 +88,13 @@ def test_bounds_for_an_unknown_clue_are_rejected() -> None:
         IntervalSolver.from_clue_text("a X+X", [2], range(1, 10), {"b": (10, 20)})
 
 
-class OrderedSolver(IntervalSolver):
-    def ordered_groups(self) -> list[list[str]]:
-        return [["a", "b"]]
-
-
 class FilteringSolver(IntervalSolver):
     def check_solution(self, letters: dict[str, int], answers: list[int]) -> bool:
         return answers[0] < answers[1]
 
 
 def test_ordered_groups_prune_domains_during_propagation() -> None:
-    solver = OrderedSolver.from_clue_text("a X\nb Y", [1, 1], range(1, 10))
+    solver = IntervalSolver.from_clue_text("a X\nb Y", [1, 1], range(1, 10), ordered_groups=[["a", "b"]])
     dom: dict[str, list[int]] = {}
     assert solver.propagate(dom, [(c, list(solver.items)) for c in solver.letters])
     assert dom["X"][-1] == 8
@@ -108,28 +103,20 @@ def test_ordered_groups_prune_domains_during_propagation() -> None:
 
 def test_ordered_groups_give_the_same_solutions_as_filtering() -> None:
     text = "a A\nb B+C"
-    ordered = OrderedSolver.from_clue_text(text, [1, 1], range(1, 5)).solve()
+    ordered = IntervalSolver.from_clue_text(text, [1, 1], range(1, 5), ordered_groups=[["a", "b"]]).solve()
     filtered = FilteringSolver.from_clue_text(text, [1, 1], range(1, 5)).solve()
     assert sorted(ordered, key=str) == sorted(filtered, key=str)
     assert len(ordered) > 0
 
 
 def test_ordered_group_with_an_unknown_name_is_rejected() -> None:
-    class BadSolver(IntervalSolver):
-        def ordered_groups(self) -> list[list[str]]:
-            return [["a", "zzz"]]
-
     with pytest.raises(ValueError):
-        BadSolver.from_clue_text("a X\nb Y", [1, 1], range(1, 10))
+        IntervalSolver.from_clue_text("a X\nb Y", [1, 1], range(1, 10), ordered_groups=[["a", "zzz"]])
 
 
 def test_a_clue_in_two_ordered_groups_is_rejected() -> None:
-    class OverlapSolver(IntervalSolver):
-        def ordered_groups(self) -> list[list[str]]:
-            return [["a", "b"], ["b"]]
-
     with pytest.raises(ValueError):
-        OverlapSolver.from_clue_text("a X\nb Y", [1, 1], range(1, 10))
+        IntervalSolver.from_clue_text("a X\nb Y", [1, 1], range(1, 10), ordered_groups=[["a", "b"], ["b"]])
 
 
 def solve_with(constraints, text="a X\nb Y", items=range(10, 40)):
