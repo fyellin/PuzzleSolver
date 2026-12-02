@@ -14,11 +14,11 @@ from solver import (
     Clues,
     ClueValue,
     ConstraintSolver,
+    EquationSolver,
     Evaluator,
     KnownClueDict,
     KnownLetterDict,
     Letter,
-    MultiEquationSolver,
 )
 from solver import DancingLinks as DancingLinks
 from solver.dancing_links import get_row_column_optional_constraints
@@ -73,19 +73,19 @@ def my_fact(value):
 
 # Look at Magpie 256 when we're done
 
-class Magpie276(MultiEquationSolver):
+class Magpie276(EquationSolver):
     MULTIPROCESSING = True
 
     @classmethod
     def run(cls):
         solver = cls()
-        solver.solve(debug=False, max_debug_depth=0, multiprocessing=True)
+        solver.solve(debug=False, max_debug_depth=0, mode='queue', task_queue_size=2_000_000_000)
         # solver.solve(debug=True, max_debug_depth=1)
 
     def __init__(self) -> None:
         # clues = Clues.clues_from_clue_sizes(ACROSS_LENGTHS, DOWN_LENGTHS)
         clues = self.get_clues()
-        super().__init__(clues, items=range(1, 100), allow_duplicates=True, task_queue_size=2_000_000_000)
+        super().__init__(clues, items=range(1, 100), allow_duplicates=True)
         self.initialize_constraints()
 
     def get_clues(self):
@@ -506,7 +506,7 @@ FOOBAR = [
 
 if __name__ == '__main__':
     start = datetime.now()
-    match 0:
+    match 1:
         case 0:
             MyDancingLinks.test_run()
         case 1:

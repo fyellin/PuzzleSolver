@@ -17,7 +17,6 @@ lazy from .equation_solver import EquationSolver, KnownLetterDict
 lazy from .evaluator import Evaluator
 lazy from .intersection import Intersection
 lazy from .interval_solver import ClueEquations, IntervalSolver
-lazy from .multi_equation_solver import MultiEquationSolver
 
 __all__ = [
     "AbstractClueValue",
@@ -46,7 +45,6 @@ __all__ = [
     "Letter",
     "LetterCountHandler",
     "Location",
-    "MultiEquationSolver",
     "Orderer",
     "Parse",
 ]

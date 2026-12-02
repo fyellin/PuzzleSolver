@@ -141,7 +141,12 @@ solver.solve(debug=False, max_debug_depth=2)
 
 The solver precomputes an optimal evaluation order (fewest unbound variables first, then most grid intersection coverage, then longest clue) and backtracks recursively. With `debug=True` it prints progress; `max_debug_depth` limits how deep the trace goes.
 
-For large search spaces use `MultiEquationSolver`, which distributes work across CPU cores with the same API.
+For large search spaces pass `mode` to distribute the work across CPU cores:
+
+- `solver.solve(mode='pool')` solves serially down to the first step with several candidates, then hands each candidate's subtree to a `multiprocessing.Pool`. It has the least overhead, and works well when that first step has many candidates.
+- `solver.solve(mode='queue')` starts a worker per CPU that share a task queue, splitting work at any depth. It balances better when the first branching is small or uneven. `task_queue_size` and `profile=True` apply to this mode only.
+
+The default, `mode='serial'`, runs in a single process.
 
 ### Adding constraints
 

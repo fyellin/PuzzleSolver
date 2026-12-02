@@ -53,7 +53,7 @@ class Magpie240(EquationSolver):
     def run() -> None:
         solver = Magpie240()
         solver.verify_is_180_symmetric()
-        solver.solve(debug=False,  multiprocessing=False)
+        solver.solve(debug=False)
 
     def __init__(self):
         clues = self.get_clues()

@@ -7,11 +7,11 @@ from solver import (
     Clue,
     ClueValue,
     DrawGridKwargs,
+    EquationSolver,
     Evaluator,
     KnownClueDict,
     KnownLetterDict,
     Location,
-    MultiEquationSolver,
 )
 
 ACROSS_LENGTHS = "413/332/44/44/233/314"
@@ -72,12 +72,12 @@ def wrapper_encode(value: str) -> Sequence[ClueValue]:
     return result
 
 
-class Magpie275 (MultiEquationSolver):
+class Magpie275 (EquationSolver):
     @classmethod
     def run(cls) -> None:
         solver = cls()
         solver.solve(debug=True, max_debug_depth=1)
-        # solver.solve()
+        # solver.solve(mode='queue')
 
     def __init__(self) -> None:
         clues = self.get_clues()

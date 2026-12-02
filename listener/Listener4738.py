@@ -6,11 +6,11 @@ from solver import (
     Clues,
     ClueValue,
     DrawGridKwargs,
+    EquationSolver,
     Evaluator,
     KnownClueDict,
     KnownLetterDict,
     Location,
-    MultiEquationSolver,
 )
 
 GRID = """
@@ -96,12 +96,11 @@ SOLUTION_LETTERS = {
     'S': 7, 'R': 9, 'B': 13, 'C': 17, 'M': 28, 'E': 23, 'G': 10, 'L': 21}
 
 
-class Listener4738(MultiEquationSolver):
+class Listener4738(EquationSolver):
     @staticmethod
     def run() -> None:
         solver = Listener4738()
-        mp = not isinstance(solver, MultiEquationSolver)
-        solver.solve(debug=True, max_debug_depth=2, multiprocessing=mp)
+        solver.solve(debug=True, max_debug_depth=2, mode='queue')
 
     def __init__(self):
         clues = self.get_clues()

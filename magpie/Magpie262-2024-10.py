@@ -11,11 +11,11 @@ from solver import (
     Clues,
     ClueValue,
     DrawGridKwargs,
+    EquationSolver,
     Evaluator,
     KnownClueDict,
     KnownLetterDict,
     Location,
-    MultiEquationSolver,
 )
 
 GRID = """
@@ -78,11 +78,11 @@ LETTERS = (6, 16, 17, 5, 12, 20, 13, 10, 3, 19, 9, 25, 26, 28, 11, 2,
            14, 21, 1, 15, 7, 22, 4,  8, 18, 0)
 
 
-class Magpie260 (MultiEquationSolver):
+class Magpie260 (EquationSolver):
     @classmethod
     def run(cls):
         solver = cls()
-        solver.solve(debug=False, multiprocessing=False, max_debug_depth=2)
+        solver.solve(debug=False, max_debug_depth=2, mode='pool')
 
     @classmethod
     def run2(cls):

@@ -1,9 +1,8 @@
 import itertools
 import multiprocessing
-import pickle
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from operator import itemgetter
@@ -11,12 +10,16 @@ from typing import Any, Literal, NamedTuple, Unpack
 
 from .base_solver import BaseSolver, KnownClueDict
 from .clue import Clue
-from .clue_types import Letter, Location
+from .clue_types import ClueValue, Letter, Location
 from .draw_grid import DrawGridKwargs
 from .evaluator import Evaluator
 from .intersection import Intersection
+from .queue_runner import DEFAULT_TASK_QUEUE_SIZE, run_queue
 
 type KnownLetterDict = dict[Letter, int]
+type SolveMode = Literal['serial', 'pool', 'queue']
+# A way of carrying out one solving step: the clue's value and the values of its new letters
+type Candidate = tuple[ClueValue, Sequence[int]]
 
 
 @dataclass
@@ -37,11 +40,28 @@ class SolvingStep(NamedTuple):
     constraints: Sequence[Callable[[], bool]]
 
 
+# The solver used by the current pool worker process; see _pool_initializer.
+_pool_solver: 'EquationSolver | None' = None
+
+
+def _pool_initializer(solver_type: 'type[EquationSolver]') -> None:
+    """Builds this worker's solver once, rather than once per task."""
+    global _pool_solver
+    _pool_solver = solver_type()
+    _pool_solver.prepare_to_solve(debug=False, max_debug_depth=-1)
+
+
+def _pool_task(task: tuple[int, int, KnownClueDict, KnownLetterDict]
+               ) -> tuple[int, list[tuple[KnownClueDict, KnownLetterDict]]]:
+    task_id, index, known_clues, known_letters = task
+    assert _pool_solver is not None
+    return task_id, _pool_solver._solve_subtree(index, known_clues, known_letters)
+
+
 class EquationSolver(BaseSolver):
     _step_count: int
     _solutions: list[tuple[KnownClueDict, KnownLetterDict]]
-    _known_letters: KnownLetterDict
-    _known_clues: KnownClueDict
+    _known_clues: KnownClueDict  # Only needed by constraints called without arguments
     _solving_order: Sequence[SolvingStep]
     _items: Sequence[int]
     _all_constraints: list[tuple[tuple[Clue, ...], Callable[[], bool]]]
@@ -75,152 +95,165 @@ class EquationSolver(BaseSolver):
         self._all_constraints.append((actual_clues, check_relationship))
 
     def solve(self, *, show_time: bool = True, debug: bool = False,
-              max_debug_depth: int = 1000, multiprocessing: bool = False):
-        self._step_count = 0
-        self._solutions = []
-        self._known_letters = {}
-        self._known_clues = {}
-        self._debug = debug
-        self._max_debug_depth = -1 if not debug else max_debug_depth
+              max_debug_depth: int = 1000, mode: SolveMode = 'serial',
+              task_queue_size: int = DEFAULT_TASK_QUEUE_SIZE, profile: bool = False):
+        """
+        Returns the list of (known_clues, known_letters) solutions.  The mode selects how
+        the search is run:
+          'serial' - a single recursive search in this process.
+          'pool'   - solve serially down to the first step with several candidates, then
+                     hand each candidate's subtree to a multiprocessing.Pool.
+          'queue'  - workers on every CPU share a task queue and split work at any depth.
+                     This balances better when the first branching is small or uneven.
+        task_queue_size and profile are only used by the 'queue' mode.
+        """
         time1 = datetime.now()
-        self._solving_order = self._get_solving_order()
+        self.prepare_to_solve(debug=debug, max_debug_depth=max_debug_depth)
         time2 = datetime.now()
-        if multiprocessing:
-            self._solve_mp(0)
-        else:
-            self._solve(0)
+        match mode:
+            case 'serial':
+                self._solve(0, {}, {})
+            case 'pool':
+                self._solve_pool()
+            case 'queue':
+                self._solve_queue(task_queue_size, profile)
+            case _:
+                raise ValueError(f'Unknown solve mode: {mode!r}')
         time3 = datetime.now()
         if show_time:
             print(f'Solutions {len(self._solutions)}; steps: {self._step_count}; '
                   f'Setup: {time2 - time1}; Execution: {time3 - time2}; Total: {time3 - time1}')
         return self._solutions
 
-    def _solve(self, current_index: int) -> None:
-        if current_index == len(self._solving_order):
-            if self.check_solution(self._known_clues, self._known_letters):
-                self.show_solution(self._known_clues, self._known_letters)
-                self._solutions.append((self._known_clues.copy(), self._known_letters.copy()))
-            return
-        clue, evaluator, clue_letters, pattern_maker, constraints = (
-            self._solving_order[current_index])
-        twin_value = self._known_clues.get(clue, None)  # None if not a twin, twin's value if it is.
-        pattern = pattern_maker(self._known_clues)
-        if current_index <= self._max_debug_depth:
-            print(f'{" | " * current_index} {clue.name} letters={clue_letters} '
-                  f'pattern="{pattern.pattern}"')
+    @property
+    def solving_order(self) -> Sequence[SolvingStep]:
+        return self._solving_order
+
+    def prepare_to_solve(self, *, debug: bool, max_debug_depth: int) -> None:
+        """Resets the search state and computes the solving order."""
+        self._step_count = 0
+        self._solutions = []
+        self._debug = debug
+        self._max_debug_depth = max_debug_depth if debug else -1
+        self._solving_order = self._get_solving_order()
+
+    def expand_step(self, index: int, known_clues: KnownClueDict, known_letters: KnownLetterDict
+                    ) -> Iterator[Candidate]:
+        """
+        Yields (clue_value, letter_values) for each legal way to carry out step "index" of the
+        solving order.  While a candidate is yielded, known_clues and known_letters have been
+        updated to include it, so the caller can recurse on them directly.  When the generator
+        finishes, they have been restored to their original contents.
+        """
+        clue, evaluator, clue_letters, pattern_maker, constraints = self._solving_order[index]
+        twin_value = known_clues.get(clue, None)  # None if not a twin, twin's value if it is.
+        pattern = pattern_maker(known_clues)
+        show = index <= self._max_debug_depth
+        indent = ' | ' * index
+        if show:
+            print(f'{indent} {clue.name} letters={clue_letters} pattern="{pattern.pattern}"')
         try:
-            for next_letter_values in self.get_letter_values(self._known_letters, clue_letters):
+            for letter_values in self.get_letter_values(known_letters, clue_letters):
                 self._step_count += 1
-                for letter, value in zip(clue_letters, next_letter_values, strict=True):
-                    self._known_letters[letter] = value
-                clue_values = evaluator(self._known_letters)
+                known_letters.update(zip(clue_letters, letter_values, strict=True))
+                clue_values = evaluator(known_letters)
                 if twin_value:
-                    if twin_value not in clue_values:
-                        continue
-                    if current_index <= self._max_debug_depth:
-                        print(f'{" | " * current_index} {clue.name} TWIN {clue_letters} '
-                              f'{next_letter_values} {twin_value} ({clue.length}): -->')
-                    self._solve(current_index + 1)
+                    if twin_value in clue_values:
+                        if show:
+                            print(f'{indent} {clue.name} TWIN {clue_letters} {letter_values} '
+                                  f'{twin_value} ({clue.length}): -->')
+                        yield twin_value, letter_values
                     continue
                 for clue_value in clue_values:
                     if not (clue_value and pattern.fullmatch(str(clue_value))):
                         continue
-                    self._known_clues.pop(clue, None)
-                    if not self._allow_duplicates and clue_value in self._known_clues.values():
+                    known_clues.pop(clue, None)
+                    if not self._allow_duplicates and clue_value in known_clues.values():
                         continue
-                    self._known_clues[clue] = clue_value
-                    if not all(constraint() for constraint in constraints):
-                        continue
-                    if current_index <= self._max_debug_depth:
-                        print(f'{" | " * current_index} {clue.name} {"".join(clue_letters)} '
-                              f'{next_letter_values} {clue_value} ({clue.length}): -->')
-                    self._solve(current_index + 1)
-
+                    known_clues[clue] = clue_value
+                    bad_constraint = next((constraint for constraint in constraints
+                                           if not constraint(known_clues)), None)
+                    if show:
+                        failure = f' X {bad_constraint.__name__}' if bad_constraint else ''
+                        print(f'{indent} {clue.name} {"".join(clue_letters)} {letter_values} '
+                              f'{clue_value} ({clue.length}): -->{failure}')
+                    if not bad_constraint:
+                        yield clue_value, letter_values
         finally:
             for letter in clue_letters:
-                self._known_letters.pop(letter, None)
+                known_letters.pop(letter, None)
             if not twin_value:
-                self._known_clues.pop(clue, None)
+                known_clues.pop(clue, None)
 
-    def _solve_mp(self, current_index: int) -> None:
-        assert current_index < len(self._solving_order)
-        clue, evaluator, clue_letters, pattern_maker, constraints = (
-            self._solving_order[current_index])
-        twin_value = self._known_clues.get(clue, None)  # None if not a twin, twin's value if it is.
-        assert twin_value is None
-        pattern = pattern_maker(self._known_clues)
-        if current_index < self._max_debug_depth:
-            print(f'{" | " * current_index} {clue.name} letters={clue_letters} '
-                  f'pattern="{pattern.pattern}"')
+    def extend_state(self, index: int, known_clues: KnownClueDict, known_letters: KnownLetterDict,
+                     clue_value: ClueValue, letter_values: Sequence[int]
+                     ) -> tuple[KnownClueDict, KnownLetterDict]:
+        """Returns copies of the two dictionaries updated with a candidate for step "index"."""
+        clue, _, clue_letters, _, _ = self._solving_order[index]
+        return (known_clues | {clue: clue_value},
+                known_letters | dict(zip(clue_letters, letter_values, strict=True)))
 
-        items = []
-        for next_letter_values in self.get_letter_values(self._known_letters, clue_letters):
-            self._known_letters.update(zip(clue_letters, next_letter_values, strict=True))
-            clue_values = evaluator(self._known_letters)
-            for clue_value in clue_values:
-                if not (clue_value and pattern.fullmatch(str(clue_value))):
-                    continue
-                self._known_clues.pop(clue, None)
-                if not self._allow_duplicates and clue_value in self._known_clues.values():
-                    continue
-                self._known_clues[clue] = clue_value
-                if not all(constraint() for constraint in constraints):
-                    continue
-                if current_index <= self._max_debug_depth:
-                    print(f'{" | " * current_index} {clue.name} {"".join(clue_letters)} '
-                          f'{next_letter_values} {clue_value} ({clue.length}): -->')
-                items.append((clue_value, *next_letter_values))
-        if len(items) == 0:
-            raise Exception("Unexpected lack of qualified items")
-        elif len(items) == 1:
-            self._solve_mp(current_index + 1)
-        else:
-            known_clues = self._known_clues
-            known_letters = self._known_letters
-            args = [(id, type(self), current_index,
-                     pickle.dumps(known_clues | {clue: clue_value}),
-                     known_letters | dict(zip(clue_letters, letter_values, strict=True)))
-                    for id, (clue_value, *letter_values) in enumerate(items)]
-            seen = {id for id, *_ in args}
-            print(f'There are {len(args)} processes')
-            max_id = 0
-            with multiprocessing.Pool() as pool:
-                results = pool.imap_unordered(self._mp_bridge, args)
-                for (id, solutions) in results:
-                    seen.remove(id)
-                    max_id = max(max_id, id)
-                    clue_value, *letter_values = items[id]
-                    unfinished_ids = sorted(x for x in seen if x < max_id)
-                    unfinished_letters = [items[id][1:] for id in unfinished_ids]
-                    print(f'{id} {clue.name} {"".join(clue_letters)} '
-                          f'{letter_values} {clue_value} ({clue.length}): --> '
-                          f'{len(solutions)} {unfinished_letters} {len(seen)}')
-                    for clue_values, letter_values in solutions:
-                        self._solutions.append((clue_values, letter_values))
+    def _solve(self, index: int, known_clues: KnownClueDict, known_letters: KnownLetterDict
+               ) -> None:
+        if index == len(self._solving_order):
+            if self.check_solution(known_clues, known_letters):
+                self.show_solution(known_clues, known_letters)
+                self._solutions.append((known_clues.copy(), known_letters.copy()))
+            return
+        for _ in self.expand_step(index, known_clues, known_letters):
+            self._solve(index + 1, known_clues, known_letters)
 
-    @staticmethod
-    def _mp_bridge(arg):
-        id, my_type, current_index, pickled_known_clues, known_letters = arg
-        self = my_type()
-        # known_clues can't be unpickled until we call Clue.set_pickle_solver.
-        Clue.set_pickle_solver(self)
-        known_clues = pickle.loads(pickled_known_clues)
-        return self._handle_multiprocessing(id, current_index, known_clues, known_letters)
+    def _solve_pool(self) -> None:
+        known_clues: KnownClueDict = {}
+        known_letters: KnownLetterDict = {}
+        index = 0
+        candidates: list[Candidate] = []
+        # Follow the forced steps until we reach one that has several candidates.
+        while index < len(self._solving_order):
+            candidates = list(self.expand_step(index, known_clues, known_letters))
+            if len(candidates) != 1:
+                break
+            known_clues, known_letters = self.extend_state(index, known_clues, known_letters,
+                                                           *candidates[0])
+            index += 1
+        if index == len(self._solving_order):
+            self._solve(index, known_clues, known_letters)
+        elif candidates:
+            self._solve_candidates_in_pool(index, candidates, known_clues, known_letters)
 
-    def _handle_multiprocessing(self, id, current_index, known_clues, known_letters):
-        self._step_count = 0
+    def _solve_candidates_in_pool(self, index: int, candidates: Sequence[Candidate],
+                                  known_clues: KnownClueDict, known_letters: KnownLetterDict
+                                  ) -> None:
+        clue, _, clue_letters, _, _ = self._solving_order[index]
+        tasks = [(task_id, index + 1, *self.extend_state(index, known_clues, known_letters,
+                                                         *candidate))
+                 for task_id, candidate in enumerate(candidates)]
+        print(f'There are {len(tasks)} processes')
+        seen = set(range(len(tasks)))
+        max_id = 0
+        with multiprocessing.Pool(initializer=_pool_initializer, initargs=(type(self),)) as pool:
+            for task_id, solutions in pool.imap_unordered(_pool_task, tasks):
+                seen.remove(task_id)
+                max_id = max(max_id, task_id)
+                clue_value, letter_values = candidates[task_id]
+                unfinished_letters = [candidates[i][1] for i in sorted(seen) if i < max_id]
+                print(f'{task_id} {clue.name} {"".join(clue_letters)} '
+                      f'{letter_values} {clue_value} ({clue.length}): --> '
+                      f'{len(solutions)} {unfinished_letters} {len(seen)}')
+                self._solutions.extend(solutions)
+
+    def _solve_subtree(self, index: int, known_clues: KnownClueDict,
+                       known_letters: KnownLetterDict) -> list[tuple[KnownClueDict, KnownLetterDict]]:
+        """Runs in a pool worker: solves everything from step "index" on."""
         self._solutions = []
+        self._solve(index, known_clues, known_letters)
+        return list(self._solutions)
 
-        self._known_letters = known_letters
-        self._known_clues = known_clues
-        self._debug = False
-        self._max_debug_depth = -1
-        self._solving_order = self._get_solving_order()
-        for i in range(current_index + 1):
-            clue, *_ = self._solving_order[i]
-            assert clue in self._known_clues
-        self._solve(current_index + 1)
-        return id, list(self._solutions)
+    def _solve_queue(self, task_queue_size: int, profile: bool) -> None:
+        for known_clues, known_letters in run_queue(type(self), task_queue_size=task_queue_size,
+                                                    profile=profile):
+            self.show_solution(known_clues, known_letters)
+            self._solutions.append((known_clues, known_letters))
 
     def _get_solving_order(self) -> Sequence[SolvingStep]:
         """Figures out the best order to solve the various clues."""
