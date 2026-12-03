@@ -85,10 +85,13 @@ class EquationSolver(BaseSolver):
         if not name:
             name = '_'.join(clue.name for clue in actual_clues)
 
-        def check_relationship(known_clues=None) -> bool:
-            if known_clues is None:
-                known_clues = self._known_clues
-            return predicate(*(known_clues[clue] for clue in actual_clues))
+        getter = itemgetter(*actual_clues)  # returns a tuple, unless there is only one clue
+        if len(actual_clues) == 1:
+            def check_relationship(known_clues=None) -> bool:
+                return predicate(getter(self._known_clues if known_clues is None else known_clues))
+        else:
+            def check_relationship(known_clues=None) -> bool:
+                return predicate(*getter(self._known_clues if known_clues is None else known_clues))
 
         check_relationship.__name__ = name
 
@@ -148,6 +151,10 @@ class EquationSolver(BaseSolver):
         clue, evaluator, clue_letters, pattern_maker, constraints = self._solving_order[index]
         twin_value = known_clues.get(clue, None)  # None if not a twin, twin's value if it is.
         pattern = pattern_maker(known_clues)
+        # Most steps bind 0 or 1 new letters, so avoid building a zip for those.
+        letter_count = len(clue_letters)
+        if letter_count == 1:
+            letter, = clue_letters
         show = index <= self._max_debug_depth
         indent = ' | ' * index
         if show:
@@ -155,7 +162,10 @@ class EquationSolver(BaseSolver):
         try:
             for letter_values in self.get_letter_values(known_letters, clue_letters):
                 self._step_count += 1
-                known_letters.update(zip(clue_letters, letter_values, strict=True))
+                if letter_count == 1:
+                    known_letters[letter] = letter_values[0]
+                elif letter_count:
+                    known_letters.update(zip(clue_letters, letter_values, strict=True))
                 clue_values = evaluator(known_letters)
                 if twin_value:
                     if twin_value in clue_values:
@@ -171,8 +181,11 @@ class EquationSolver(BaseSolver):
                     if not self._allow_duplicates and clue_value in known_clues.values():
                         continue
                     known_clues[clue] = clue_value
-                    bad_constraint = next((constraint for constraint in constraints
-                                           if not constraint(known_clues)), None)
+                    bad_constraint = None
+                    for constraint in constraints:
+                        if not constraint(known_clues):
+                            bad_constraint = constraint
+                            break
                     if show:
                         failure = f' X {bad_constraint.__name__}' if bad_constraint else ''
                         print(f'{indent} {clue.name} {"".join(clue_letters)} {letter_values} '
@@ -267,6 +280,8 @@ class EquationSolver(BaseSolver):
             for clue in self._clue_list for evaluator in clue.evaluators
         }
         constraints = [(checker, set(clues)) for clues, checker in self._all_constraints]
+        # Constraints on fewer clues are cheaper and tend to reject more, so check them first.
+        constraint_clue_count = {checker: len(clues) for checker, clues in constraints}
 
         # We want to look at clues that have a constraint, even if they have no clues. We
         # create a fake evaluator that just returns the list of possible values.
@@ -315,6 +330,7 @@ class EquationSolver(BaseSolver):
                 clues.discard(clue)
             # Pull out the constraints for which we've now got solutions to all of its clues
             done_constraints = [checker for checker, clues in constraints if not clues]
+            done_constraints.sort(key=constraint_clue_count.__getitem__)  # stable
             constraints = [(checker, clues) for checker, clues in constraints if clues]
             result.append(SolvingStep(clue, clue_info.evaluator,
                                       tuple(sorted(clue_info.unbound_letters)),

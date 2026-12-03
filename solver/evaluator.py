@@ -1,10 +1,13 @@
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import ClassVar, cast
 
 from .clue_types import ClueValue, Letter
 from .equation_parser import EquationParser
+
+# standard_wrapper remembers the results for this many distinct argument tuples per evaluator
+MAX_CACHE_SIZE = 1 << 17
 
 type WrapperType[C, W] = Callable[[Evaluator[C, W], dict[Letter, int]], Iterable[W]]
 
@@ -16,6 +19,8 @@ class Evaluator[C, W]:
     _expression: str
     _vars: Sequence[Letter]
     _equation_parser: ClassVar[EquationParser | None] = None
+    _cache: dict[tuple, tuple[str, ...]] = field(default_factory=dict, init=False, repr=False,
+                                                 compare=False)
 
     @classmethod
     def create_evaluator(cls, expression: str,
@@ -83,14 +88,22 @@ class Evaluator[C, W]:
         return self._compiled_code
 
     def standard_wrapper(self, value_dict: dict[Letter, int]) -> Iterable[str]:
+        # The result depends only on the values of our variables, and the search asks about
+        # the same few values over and over, so remember the answers.
+        args = tuple(map(value_dict.__getitem__, self._vars))
         try:
-            result = self._compiled_code(*(value_dict[x] for x in self._vars))
+            return self._cache[args]
+        except KeyError:
+            pass
+        try:
+            result = self._compiled_code(*args)
             int_result = int(result)
-            if result == int_result > 0:
-                return str(int_result),
-            return ()
+            answer = (str(int_result),) if result == int_result > 0 else ()
         except ArithmeticError:
-            return ()
+            answer = ()
+        if len(self._cache) < MAX_CACHE_SIZE:
+            self._cache[args] = answer
+        return answer
 
     def raw_call(self, value_dict: dict[Letter, int]) -> C:
         return self._compiled_code(*(value_dict[x] for x in self._vars))

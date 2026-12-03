@@ -58,8 +58,7 @@ def run_queue(solver_type: 'type[EquationSolver]', *, task_queue_size: int = DEF
         else:
             Worker(solver_type, task_queue, result_queue, id=1, profile_dir=profile_dir).run()
 
-        if profile:
-            print(f'Task queue stats: {task_queue.stats()}')
+        print(f'Task queue stats: {task_queue.stats()}', flush=True)
         task_queue.close(True)
 
         solutions = []
@@ -99,9 +98,9 @@ class Worker(multiprocessing.Process):
                 try:
                     next_task = self.task_queue.get(False)
                 except queue.Empty:
-                    print(f'{self.name} is waiting for input')
+                    print(f'{self.name} is waiting for input', flush=True)
                     next_task = self.task_queue.get()
-                    print(f'{self.name} is no longer waiting for input')
+                    print(f'{self.name} is no longer waiting for input', flush=True)
                 if next_task is None:  # Poison pill for shutdown
                     self.task_queue.task_done()
                     break
@@ -120,7 +119,7 @@ class Worker(multiprocessing.Process):
         solver = self.solver
         task_queue = self.task_queue
 
-        print(f'{self.name}#{self.job} READ ({current_index}, {len(states)}) {task_queue}')
+        print(f'{self.name}#{self.job} READ ({current_index}, {len(states)}) {task_queue}', flush=True)
 
         local_queue = deque([(current_index, states)])
 
@@ -141,7 +140,7 @@ class Worker(multiprocessing.Process):
                 solutions = [state for state in finished if solver.check_solution(*state)]
                 for solution in solutions:
                     self.result_queue.put(solution)
-                print(f'{self.name}#{self.job}/{queue_count} solve {len(solutions)}')
+                print(f'{self.name}#{self.job}/{queue_count} solve {len(solutions)}', flush=True)
                 continue
 
             task_queue_full = False
@@ -163,7 +162,7 @@ class Worker(multiprocessing.Process):
             if write_count:
                 print(f'{self.name}#{self.job}/{queue_count} WRITE '
                       f'({current_index}: {len(states):,}) -> '
-                      f'({current_index + 1}: {write_total:,}) +{write_count} {task_queue}')
+                      f'({current_index + 1}: {write_total:,}) +{write_count} {task_queue}', flush=True)
 
     def expand_states(self, current_index: int, states: Sequence[State]) -> list[Result]:
         """Carries out step current_index on every state."""

@@ -52,7 +52,6 @@ class SharedMemoryQueue[T]:
         self.memory = shared_memory.SharedMemory(create=True, size=size)
         self.state_lock = RLock()
         self.stats_lock = Lock()
-        self.print_lock = Lock()
         self.is_not_full = Condition(self.state_lock)
         self.is_not_empty = Condition(self.state_lock)
         self.all_tasks_done = Condition(self.state_lock)
@@ -87,14 +86,12 @@ class SharedMemoryQueue[T]:
             if flags & WRITING_IN_PROGRESS:
                 struct.pack_into("II", data, read_start, size, flags | READER_WAITING)
                 if self.debug:
-                    with self.print_lock:
-                        print(f"GET #{get_count}: Waiting for write to {pickle_start}-{pickle_end}")
+                    print(f"GET #{get_count}: Waiting for write to {pickle_start}-{pickle_end}", flush=True)
                 while flags & WRITING_IN_PROGRESS:
                     self.waiting_for_write.wait()
                     _size, flags, = struct.unpack_from("II", data, read_start)
                 if self.debug:
-                    with self.print_lock:
-                        print(f"GET #{get_count}: Write is finished {read_start}-{pickle_end})")
+                    print(f"GET #{get_count}: Write is finished {read_start}-{pickle_end})", flush=True)
 
         if pickle_end <= data_size:
             pickled_result = data[pickle_start:pickle_end]
@@ -106,14 +103,12 @@ class SharedMemoryQueue[T]:
         try:
             result = pickle.loads(pickled_result)
             if self.debug:
-                with self.print_lock:
-                    print(f"GET #{get_count}: {pickle_start - 8:,} - {pickle_end:,} "
-                          f"(size={size:,}) {self.hasher(pickled_result).hexdigest()}")
+                print(f"GET #{get_count}: {pickle_start - 8:,} - {pickle_end:,} "
+                      f"(size={size:,}) {self.hasher(pickled_result).hexdigest()}", flush=True)
         except pickle.UnpicklingError:
-            with self.print_lock:
-                print(f"GET ERROR #{get_count}: "
-                      f"{pickle_start - 8:,} - {pickle_end:,} (size={size:,}) "
-                      f"{self.hasher(pickled_result).hexdigest()}")
+            print(f"GET ERROR #{get_count}: "
+                  f"{pickle_start - 8:,} - {pickle_end:,} (size={size:,}) "
+                  f"{self.hasher(pickled_result).hexdigest()}", flush=True)
             raise
         finally:
             # Even if the value can't be unpickled, the space must be given back, or the
@@ -194,18 +189,16 @@ class SharedMemoryQueue[T]:
             if flags & READER_WAITING:
                 self.waiting_for_write.notify_all()
                 if self.debug:
-                    with self.print_lock:
-                        print(f"PUT FOR GETTER#{put_count}: {end:,} - {pickle_end:,} "
-                              f"(size={size:,}) {self.hasher(pickled_value).hexdigest()}")
+                    print(f"PUT FOR GETTER#{put_count}: {end:,} - {pickle_end:,} "
+                          f"(size={size:,}) {self.hasher(pickled_value).hexdigest()}", flush=True)
         with self.stats_lock:
             state[MAX_COUNT_OFFSET] = max(state[MAX_COUNT_OFFSET], qsize)
             state[MAX_LENGTH_OFFSET] = max(state[MAX_LENGTH_OFFSET], size)
             state[TOTAL_SIZE_OFFSET] += size
 
         if self.debug:
-            with self.print_lock:
-                print(f"PUT #{put_count}: {end:,} - {pickle_end:,} "
-                      f"(size={size:,}) {self.hasher(pickled_value).hexdigest()}")
+            print(f"PUT #{put_count}: {end:,} - {pickle_end:,} "
+                  f"(size={size:,}) {self.hasher(pickled_value).hexdigest()}", flush=True)
 
     def is_get_waiting(self) -> bool:
         with self.state_lock:
