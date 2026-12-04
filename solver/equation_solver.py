@@ -1,6 +1,5 @@
 import itertools
 import multiprocessing
-import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
@@ -13,7 +12,7 @@ from .clue import Clue
 from .clue_types import ClueValue, Letter, Location
 from .draw_grid import DrawGridKwargs
 from .evaluator import Evaluator
-from .intersection import Intersection
+from .intersection import Intersection, PatternLike
 from .queue_runner import DEFAULT_TASK_QUEUE_SIZE, run_queue
 
 type KnownLetterDict = dict[Letter, int]
@@ -36,8 +35,8 @@ class SolvingStep(NamedTuple):
     clue: Clue  # The clue we are solving
     evaluator: Evaluator
     letters: Sequence[Letter]  # The letters we are assigning a value in this step
-    pattern_maker: Callable[[KnownClueDict], re.Pattern[str]]  # a pattern maker
-    constraints: Sequence[Callable[[], bool]]
+    pattern_maker: Callable[[KnownClueDict], PatternLike]  # a pattern maker
+    constraints: Sequence[Callable[[KnownClueDict], bool]]
 
 
 # The solver used by the current pool worker process; see _pool_initializer.
@@ -61,10 +60,9 @@ def _pool_task(task: tuple[int, int, KnownClueDict, KnownLetterDict]
 class EquationSolver(BaseSolver):
     _step_count: int
     _solutions: list[tuple[KnownClueDict, KnownLetterDict]]
-    _known_clues: KnownClueDict  # Only needed by constraints called without arguments
     _solving_order: Sequence[SolvingStep]
     _items: Sequence[int]
-    _all_constraints: list[tuple[tuple[Clue, ...], Callable[[], bool]]]
+    _all_constraints: list[tuple[tuple[Clue, ...], Callable[[KnownClueDict], bool]]]
     _debug: bool
     _max_debug_depth: int
 
@@ -87,11 +85,11 @@ class EquationSolver(BaseSolver):
 
         getter = itemgetter(*actual_clues)  # returns a tuple, unless there is only one clue
         if len(actual_clues) == 1:
-            def check_relationship(known_clues=None) -> bool:
-                return predicate(getter(self._known_clues if known_clues is None else known_clues))
+            def check_relationship(known_clues: KnownClueDict) -> bool:
+                return predicate(getter(known_clues))
         else:
-            def check_relationship(known_clues=None) -> bool:
-                return predicate(*getter(self._known_clues if known_clues is None else known_clues))
+            def check_relationship(known_clues: KnownClueDict) -> bool:
+                return predicate(*getter(known_clues))
 
         check_relationship.__name__ = name
 
@@ -351,7 +349,7 @@ class EquationSolver(BaseSolver):
         return tuple(result)
 
     def make_pattern_generator(self, clue: Clue, intersections: Sequence[Intersection]) -> \
-            Callable[[KnownClueDict], re.Pattern[str]]:
+            Callable[[KnownClueDict], PatternLike]:
         """
         This method takes a clue and the intersections of this clue with other clues whose values are already
         known when we assign a value to this clue.  It returns a function.

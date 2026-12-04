@@ -1,10 +1,56 @@
 import re
 from collections.abc import Callable, Sequence
-from typing import NamedTuple
+from typing import NamedTuple, Protocol
 
 from .base_solver import BaseSolver, KnownClueDict
 from .clue import Clue
 from .clue_types import ClueValue, Location
+
+
+class PatternLike(Protocol):
+    """What the solver needs from a pattern: fullmatch() for its truthiness, and pattern for debugging."""
+    @property
+    def pattern(self) -> str: ...
+
+    def fullmatch(self, text: str) -> bool | re.Match[str] | None: ...
+
+
+class SimplePattern(PatternLike):
+    """
+    A faster stand-in for re.Pattern when a clue's pattern is nothing but "." and "[1-9]" (or "[^0]"),
+    with some positions forced to a particular digit by intersections.  It assumes that the text being
+    matched consists only of digits, so that "[1-9]" and "[^0]" are both the same as "not 0".
+    """
+    __slots__ = ('length', 'fixed', 'nonzero')
+
+    def __init__(self, length: int, fixed: Sequence[tuple[int, str]], nonzero: Sequence[int]) -> None:
+        self.length = length
+        self.fixed = fixed  # (index, digit) pairs that intersections force
+        self.nonzero = nonzero  # indexes that may not be '0'.  Never includes an index of fixed.
+
+    def fullmatch(self, text: str) -> bool:
+        if len(text) != self.length:
+            return False
+        for index, digit in self.fixed:
+            if text[index] != digit:
+                return False
+        for index in self.nonzero:
+            if text[index] == '0':
+                return False
+        return True
+
+    @property
+    def pattern(self) -> str:
+        chars = ['.'] * self.length
+        for index in self.nonzero:
+            chars[index] = '[1-9]'
+        for index, digit in self.fixed:
+            chars[index] = digit
+        return ''.join(chars)
+
+
+# The only regular expressions that SimplePattern knows how to replace
+SIMPLE_REGEXPS = frozenset({'.', '[1-9]', '[^0]'})
 
 
 class Intersection(NamedTuple):
@@ -39,7 +85,7 @@ class Intersection(NamedTuple):
 
     @staticmethod
     def make_pattern_generator(clue: Clue, intersections: Sequence[Intersection], solver: BaseSolver) -> \
-            Callable[[KnownClueDict], re.Pattern[str]]:
+            Callable[[KnownClueDict], PatternLike]:
         """
         This method takes a clue and the intersections of this clue with other clues whose values
         are already known when we assign a value to this clue.  It returns a function.
@@ -55,6 +101,9 @@ class Intersection(NamedTuple):
                location that is the start of another clue.]
         """
         pattern_list = [solver.get_allowed_regexp(location) for location in clue.locations]
+
+        if SIMPLE_REGEXPS.issuperset(pattern_list):
+            return Intersection._make_simple_generator(clue, intersections, pattern_list)
 
         if not intersections:
             # There are no intersections.  We just return a function that generates our pattern.
@@ -78,6 +127,32 @@ class Intersection(NamedTuple):
             args = (known_clues[x.other_clue][x.other_index] for x in intersections)
             regexp = pattern_format.format(*args)
             return re.compile(regexp)
+
+        return getter
+
+    @staticmethod
+    def _make_simple_generator(clue: Clue, intersections: Sequence[Intersection],
+                               pattern_list: Sequence[str]) -> Callable[[KnownClueDict], PatternLike]:
+        """The same contract as make_pattern_generator(), when pattern_list only has simple entries."""
+        assert all(intersection.this_clue == clue for intersection in intersections)
+        # As with the regular expression, only the first intersection at an index counts.
+        first_at_index: dict[int, Intersection] = {}
+        for intersection in intersections:
+            first_at_index.setdefault(intersection.this_index, intersection)
+        sources = tuple((index, x.other_clue, x.other_index) for index, x in first_at_index.items())
+        # A forced digit replaces "not 0" at its index, so a forced '0' is allowed.
+        nonzero = tuple(i for i, regexp in enumerate(pattern_list)
+                        if regexp != '.' and i not in first_at_index)
+        length = clue.length
+
+        if not sources:
+            pattern = SimplePattern(length, (), nonzero)
+            return lambda _: pattern
+
+        def getter(known_clues: KnownClueDict) -> SimplePattern:
+            fixed = tuple((index, known_clues[other_clue][other_index])
+                          for index, other_clue, other_index in sources)
+            return SimplePattern(length, fixed, nonzero)
 
         return getter
 
