@@ -8,14 +8,12 @@ from solver import (
     Clue,
     Clues,
     ClueValue,
-    ConstraintSolver,
+    DancingLinksSolver,
     EquationSolver,
     Evaluator,
     KnownClueDict,
     KnownLetterDict,
 )
-from solver import DancingLinks as DancingLinks
-from solver.dancing_links import get_row_column_optional_constraints
 
 CLUES = """
 a H! −E+A−D
@@ -251,12 +249,11 @@ class Magpie276(EquationSolver):
         return tuple(str(88 + delta) for delta in (0, 1) if across_total + delta in down_totals)
 
     def show_solution(self, known_clues: KnownClueDict, known_letters: KnownLetterDict) -> None:
-        result = [known_clues[clue] for clue in self.clue_list]
-        dl = MyDancingLinks()
-        results = dl.dancing_links(known_clues)
-        for result in results:
-            solution = {dl.clue_named(key): value for key, value in result}
-            dl.show_solution(solution)
+        # MyDancingLinks wants the across values followed by the down values, and then it
+        # works out where they go in the grid, and shows each way of doing so.
+        values = [known_clues[clue] for clue in self.clue_list if clue.is_across]
+        values += [known_clues[clue] for clue in self.clue_list if not clue.is_across]
+        MyDancingLinks(values).solve(show_time=False)
 
 
 """
@@ -286,57 +283,35 @@ u  C    L+E−A+CH
 
 """
 
-
-class MyDancingLinks (ConstraintSolver):
-    def __init__(self):
-        clues = Clues.clues_from_clue_sizes(ACROSS_LENGTHS, DOWN_LENGTHS)
-        super().__init__(clues)
-
+class MyDancingLinks (DancingLinksSolver):
     @classmethod
-    def test_run(cls):
-        other_solver = Magpie276()
+    def run(cls):
         for result in FOOBAR:
-            known_clues = dict(zip(other_solver.clue_list, result))
-            solver = cls()
-            results = solver.dancing_links(known_clues)
-            for result in results:
-                solution = {solver.clue_named(key): value for key, value in result}
-                solver.show_solution(solution)
+            solver = cls(result)
+            solver.solve()
 
-    def dancing_links(self, solution, debug=0, show=False):
-        across_clues = [value for key, value in solution.items() if key.name <= 'm']
-        down_clues = [value for key, value in solution.items() if key.name >= 'n']
+    def __init__(self, values):
+        clues = Clues.clues_from_clue_sizes(ACROSS_LENGTHS, DOWN_LENGTHS)
+        across_values, down_values = values[0:12], values[12:]
+        for clue in clues:
+            clue.generator = lambda _, v=(across_values if clue.is_across else down_values): v
+        super().__init__(clues)
+        self.common, = set(across_values) & set(down_values)
+        # Each across two-digit clue crosses exactly one down two-digit clue.  Give both the
+        # same name, which becomes their shared color.
+        twos = [clue for clue in clues if clue.length == 2]
+        self.crossing = {}
+        for across in (clue for clue in twos if clue.is_across):
+            down, = (d for d in twos if not d.is_across and set(across.locations) & set(d.locations))
+            self.crossing[across] = self.crossing[down] = across.name
 
-        optional_constraints = get_row_column_optional_constraints(7, 7)
-        constraints = {}
-        for clue in self.clue_list:
-            code = 'aa' if clue.is_across else 'dd'
-            for value in (across_clues if clue.is_across else down_clues):
-                if len(value) != clue.length:
-                    continue
-                constraint = [f'{clue.name}', f'{value}{code}',
-                              *clue.dancing_links_rc_constraints(value)]
-                constraints[(clue.name, value)] = constraint
-        intersection, = [x for x in across_clues if x in down_clues]
+    def get_clue_value_constraints(self, clue, value, optional_constraints):
+        if value == self.common:
+            # Only clues of the same color may share this value: a crossing pair.
+            optional_constraints.add(f'val_{value}')
+            return [(f'val_{value}', self.crossing.get(clue, clue.name))]
+        return super().get_clue_value_constraints(clue, value, optional_constraints)
 
-        across_twos = [clue for clue in self.clue_list if clue.length == 2 and clue.is_across]
-        down_twos = [clue for clue in self.clue_list if clue.length == 2 and not clue.is_across]
-        for clue1, clue2 in itertools.product(across_twos, down_twos):
-            if not any(clue1.locations[i] == clue2.locations[i] for i in range(2)):
-                constraint = f'{clue1.name}≠{clue2.name}'
-                constraints[(clue1.name, intersection)].append(constraint)
-                constraints[(clue2.name, intersection)].append(constraint)
-                optional_constraints.add(constraint)
-
-        results = []
-        solver = DancingLinks(constraints, optional_constraints=optional_constraints, row_printer=lambda x: results.append(x))
-        solver.solve(debug=debug)
-        if show:
-            for result in results:
-                solution = {self.clue_named(key): value for key, value in result}
-                self.show_solution(solution)
-
-        return results
 
 FOOBAR = [
 ['14', '16', '30', '53', '89', '97', '101', '110', '226', '489', '631', '721', '13', '16', '38', '61', '84', '87', '96', '99', '215', '710', '1012', '1811'],
@@ -383,7 +358,7 @@ if __name__ == '__main__':
     start = datetime.now()
     match 1:
         case 0:
-            MyDancingLinks.test_run()
+            MyDancingLinks.run()
         case 1:
             # This code takes a really long time.
             Magpie276.run()
