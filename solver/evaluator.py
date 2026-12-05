@@ -1,6 +1,8 @@
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
+from operator import itemgetter
 from typing import ClassVar, cast
 
 from .clue_types import ClueValue, Letter
@@ -21,6 +23,22 @@ class Evaluator[C, W]:
     _equation_parser: ClassVar[EquationParser | None] = None
     _cache: dict[tuple, tuple[str, ...]] = field(default_factory=dict, init=False, repr=False,
                                                  compare=False)
+    # Takes a dictionary of letter values and returns the tuple of values of our variables
+    _get_args: Callable[[dict[Letter, int]], tuple[int, ...]] = field(init=False, repr=False,
+                                                                      compare=False)
+
+    # The same as calling the evaluator, but without a Python function call in between.
+    call: Callable[[dict[Letter, int]], Iterable[W]] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self.call = partial(self._wrapper, self)
+        match self._vars:
+            case []:
+                self._get_args = lambda _: ()
+            case [only_var]:
+                self._get_args = lambda value_dict: (value_dict[only_var],)
+            case _:
+                self._get_args = itemgetter(*self._vars)  # returns a tuple for 2 or more items
 
     @classmethod
     def create_evaluator(cls, expression: str,
@@ -90,7 +108,7 @@ class Evaluator[C, W]:
     def standard_wrapper(self, value_dict: dict[Letter, int]) -> Iterable[str]:
         # The result depends only on the values of our variables, and the search asks about
         # the same few values over and over, so remember the answers.
-        args = tuple(map(value_dict.__getitem__, self._vars))
+        args = self._get_args(value_dict)
         try:
             return self._cache[args]
         except KeyError:
@@ -110,6 +128,7 @@ class Evaluator[C, W]:
 
     def set_wrapper(self, wrapper: WrapperType[C, W]):
         self._wrapper = wrapper
+        self.call = partial(wrapper, self)
 
     def __str__(self):
         return '<' + self._expression + '>'

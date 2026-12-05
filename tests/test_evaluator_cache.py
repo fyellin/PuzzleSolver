@@ -13,6 +13,26 @@ def test_results_are_cached_and_correct():
     assert len(evaluator._cache) == 2
 
 
+def test_any_number_of_variables():
+    assert tuple(Evaluator.create_evaluator('7*6')({})) == ('42',)  # no variables
+    assert tuple(Evaluator.create_evaluator('A*A')({'A': 5, 'B': 1})) == ('25',)  # one
+    assert tuple(Evaluator.create_evaluator('A+B+C')({'A': 1, 'B': 2, 'C': 3})) == ('6',)  # several
+
+
+def test_call_follows_set_wrapper():
+    evaluator = Evaluator.create_evaluator('A+1')
+    assert tuple(evaluator.call({'A': 1})) == ('2',)
+    evaluator.set_wrapper(lambda _evaluator, value_dict: ('custom',))
+    assert tuple(evaluator.call({'A': 1})) == tuple(evaluator({'A': 1})) == ('custom',)
+
+
+def test_missing_variable_is_an_error():
+    with pytest.raises(KeyError):
+        Evaluator.create_evaluator('A+B')({'A': 1})
+    with pytest.raises(KeyError):
+        Evaluator.create_evaluator('A')({'B': 1})
+
+
 def test_rejected_values_are_cached_too():
     evaluator = Evaluator.create_evaluator('A-B')
     assert tuple(evaluator({'A': 1, 'B': 5})) == ()  # not positive

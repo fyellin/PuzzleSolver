@@ -148,7 +148,11 @@ class EquationSolver(BaseSolver):
         """
         clue, evaluator, clue_letters, pattern_maker, constraints = self._solving_order[index]
         twin_value = known_clues.get(clue, None)  # None if not a twin, twin's value if it is.
+        evaluate = evaluator.call
         pattern = pattern_maker(known_clues)
+        # The dictionary holds exactly these values for the whole loop, other than the clue we
+        # are filling in.  A set is much faster than scanning known_clues.values() every time.
+        used_values = None if self._allow_duplicates else set(known_clues.values())
         # Most steps bind 0 or 1 new letters, so avoid building a zip for those.
         letter_count = len(clue_letters)
         if letter_count == 1:
@@ -164,7 +168,7 @@ class EquationSolver(BaseSolver):
                     known_letters[letter] = letter_values[0]
                 elif letter_count:
                     known_letters.update(zip(clue_letters, letter_values, strict=True))
-                clue_values = evaluator(known_letters)
+                clue_values = evaluate(known_letters)
                 if twin_value:
                     if twin_value in clue_values:
                         if show:
@@ -175,8 +179,7 @@ class EquationSolver(BaseSolver):
                 for clue_value in clue_values:
                     if not (clue_value and pattern.fullmatch(str(clue_value))):
                         continue
-                    known_clues.pop(clue, None)
-                    if not self._allow_duplicates and clue_value in known_clues.values():
+                    if used_values is not None and clue_value in used_values:
                         continue
                     known_clues[clue] = clue_value
                     bad_constraint = None
@@ -372,13 +375,14 @@ class EquationSolver(BaseSolver):
         Returns the values that can be assigned to the next "count" variables.  We know that we have already assigned
         values to the variables indicated in known_letters.
         """
+        # This returns the iterator itself, rather than being a generator that yields from it,
+        # because it is resumed once for every value tried.
         count = len(letters)
         if count == 0:
-            yield ()
-            return
+            return [()]
         known_letters = set(known_letters.values())
         unused_values = [i for i in self._items if i not in known_letters]
-        yield from itertools.permutations(unused_values, count)
+        return itertools.permutations(unused_values, count)
 
     def get_letter_values_with_duplicates(self, known_letters: KnownLetterDict, count: int, max_per_item: int) -> \
             Iterable[Sequence[int]]:

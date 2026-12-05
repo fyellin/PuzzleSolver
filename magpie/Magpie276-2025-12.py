@@ -184,17 +184,15 @@ class Magpie276(EquationSolver):
         """
         count = len(letters)
         if count == 0:
-            yield ()
-            return
+            return [()]
 
         match (count, letters[0]):
             case 1, 'E':
-                yield from ((x,) for x in range(1, 10))  # 10**2 is too big
+                return itertools.product(range(1, 10))  # 10**2 is too big
             case 1, 'H':
-                yield from ((x,) for x in range(1, 6))  # 6! is too big
+                return itertools.product(range(1, 6))  # 6! is too big
             case _:
-                yield from super().get_letter_values(known_letters, letters)
-        return
+                return super().get_letter_values(known_letters, letters)
 
     def clue_e_wrapper(self, _wrapper, letters: KnownLetterDict) -> Iterable[ClueValue]:
         if not any(isinstance(x, Clue) for x in letters.values()):
